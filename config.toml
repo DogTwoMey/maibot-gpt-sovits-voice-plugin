@@ -1,6 +1,6 @@
 [plugin]
 enabled = true
-config_version = "1.0.0"
+config_version = "1.1.0"
 
 [provider]
 manage_process = true
@@ -9,28 +9,68 @@ prewarm_on_load = true
 repository_path = "D:/GPT-SoVITS"
 python_path = "D:/GPT-SoVITS/.venv/Scripts/python.exe"
 api_script = "D:/GPT-SoVITS/api_v2.py"
+bert_base_path = "D:/GPT-SoVITS/GPT_SoVITS/pretrained_models/chinese-roberta-wwm-ext-large"
+cnhuhbert_base_path = "D:/GPT-SoVITS/GPT_SoVITS/pretrained_models/chinese-hubert-base"
+device = "cuda"
+is_half = true
 bind_host = "127.0.0.1"
 port = 9880
 startup_timeout_seconds = 180.0
 request_timeout_seconds = 180.0
 health_timeout_seconds = 2.0
 
-[model]
-version = "v2ProPlus"
-device = "cuda"
-is_half = true
-bert_base_path = "D:/GPT-SoVITS/GPT_SoVITS/pretrained_models/chinese-roberta-wwm-ext-large"
-cnhuhbert_base_path = "D:/GPT-SoVITS/GPT_SoVITS/pretrained_models/chinese-hubert-base"
-gpt_weights_path = "D:/MaiBot2/runtime/dracaene_voice_training/dracaene_mainline_v4_multimodal/training/gpt_sovits/dracaene_mainline_v5_augmented_20260821a/weights/gpt/dracaene_mainline_v5_augmented_20260821a-e6.ckpt"
-sovits_weights_path = "D:/MaiBot2/runtime/dracaene_voice_training/dracaene_mainline_v4_multimodal/training/gpt_sovits/dracaene_mainline_v5_augmented_20260821a/weights/sovits/dracaene_mainline_v5_augmented_20260821a_e4_s140.pth"
-gpt_sha256 = "33b591a01e50bd2085bad548956da07891e423cc0de7f12e7bcd947d746eea13"
-sovits_sha256 = "ce3efa62a0c2731a05016a0b940bee4ac3a561f728fd4d831fbc66caddd267e9"
+[bundle]
+manifest_path = "D:/MaiBot2/runtime/gpt_sovits_voice/bundles/dracaene-v5-e6-s4/voice-bundle.json"
+verify_hashes = true
 
-[reference]
-audio_path = "D:/MaiBot2/runtime/dracaene_voice_training/dracaene_mainline_v4_multimodal/training/exports/dataset-59ec79811bed/reviewed/neutral/conversational/d9c467d9e768553be0a446b4b097c23fce1481c21ad9c561002bc8126339adf3.wav"
-prompt_text = "韦琳娜，接下来能和我一起去下面的演练室，为后续的治疗做准备吗？"
-language = "zh"
-audio_sha256 = "cc0b90b9b1f02124835e3b43f0faff81943a15d55bedc44c92b4f5af8a68cb2c"
+[policy]
+mode = "appropriate"
+frequency_probability = 0.25
+expectation = "语音应像自然聊天中的偶发表达：在问候、安慰、祝贺、亲密交流、角色扮演或情绪明显时使用；普通事实说明、长列表、代码、链接和例行回执保持文字。"
+decision_model = "utils"
+decision_temperature = 0.0
+decision_max_tokens = 180
+decision_timeout_seconds = 20.0
+minimum_voice_confidence = 0.65
+context_ttl_seconds = 300.0
+context_capacity = 512
+reply_window_seconds = 60.0
+request_patterns = [
+  '(?:用|发|来|改成|换成).{0,6}(?:语音|声音)(?:回复|回答|说)?',
+  '(?:(?:请|麻烦|能否|可以).{0,4}(?:用)?(?:语音|声音)(?:回复|回答|说)(?:一下|吧|我)?|(?:语音|声音)(?:回复|回答|说)(?:一下|吧|我))',
+  '(?:想|要|让我).{0,8}(?:听听|听到).{0,8}(?:你|妳)?(?:的)?声音',
+  '(?:念|读|说).{0,8}(?:给我听|出来)',
+  '(?:唱|哼|朗读|讲故事|耳语|悄悄说|大声说).{0,12}(?:给我听|一下|一段|吧)?',
+  '\b(?:send|use|reply|respond|answer|speak|say|read)(?:\s+\w+){0,3}\s+(?:voice|audio|tts)\b',
+  '\b(?:voice|audio|tts)\s+(?:reply|response|answer)\b',
+  '\b(?:sing|whisper|read\s+aloud|tell\s+me\s+a\s+story)\b',
+]
+deny_patterns = [
+  '(?:不要|别|无需|不用|禁止|停止).{0,8}(?:语音|声音|voice|tts)',
+  '(?:语音|声音|voice|tts).{0,8}(?:不要|别|关掉|关闭|停止)',
+  '(?:只|仅)(?:要|需|用)?(?:文字|打字)(?:回复|回答)?',
+  '(?:文字|打字)(?:回复|回答)?(?:就好|即可|吧)',
+  '别出声',
+  '\b(?:no|without|disable|stop|turn\s+off)\s+(?:voice|audio|tts)\b',
+  '\b(?:do\s+not|don.t)\s+(?:use|send|reply|respond|speak|say).{0,20}\b(?:voice|audio|tts)\b',
+  '\b(?:voice|audio|tts)\s+(?:off|disabled?)\b',
+  '\b(?:(?:text|typing)\s+only|only\s+(?:text|typing))\b',
+]
+
+[emotion]
+mode = "auto"
+default_profile = "neutral"
+allowed_profiles = ["neutral", "happy", "sad"]
+expectation = "保持德蕾琪娜克制、温和的日常表达；只有语义明确时才使用强情绪，拿不准时选择 neutral。"
+minimum_confidence = 0.6
+
+[scene]
+mode = "auto"
+default_scene = "speech"
+allowed_scenes = ["speech", "audiobook", "asmr", "stage"]
+expectation = "普通对话使用 speech；连续叙事或较长朗读使用 audiobook；明确要求轻声、耳语或亲密低语时使用 asmr；戏剧化、宣告或舞台表演语气使用 stage。singing 只在用户明确要求且确有合适参考时使用。"
+minimum_confidence = 0.6
+reference_profiles = {}
 
 [inference]
 text_language = "zh"
@@ -47,8 +87,13 @@ seed = 2333
 parallel_infer = true
 repetition_penalty = 1.35
 
+[postprocess.sox]
+enabled = false
+binary = "sox"
+output_bits = 16
+profile_override = "auto"
+
 [delivery]
-auto_voice = true
 platforms = ["qq"]
 transport = "voiceurl"
 min_text_length = 1

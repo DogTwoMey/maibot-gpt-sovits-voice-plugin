@@ -16,8 +16,8 @@ def test_config_toml_matches_strong_typed_defaults(plugin_module: Any) -> None:
     assert config_data == plugin_module.GPTSoVITSVoicePlugin.build_default_config()
 
 
-def test_components_declare_after_send_and_operator_commands(plugin_module: Any) -> None:
-    """自动入口为 OBSERVE Hook，管理入口均要求 operator。"""
+def test_components_declare_natural_reply_hooks_and_operator_commands(plugin_module: Any) -> None:
+    """自然语音使用四 Hook 精确关联，管理入口均要求 operator。"""
 
     plugin = plugin_module.create_plugin()
     components = plugin.get_components()
@@ -25,8 +25,24 @@ def test_components_declare_after_send_and_operator_commands(plugin_module: Any)
 
     hook = by_name["gpt_sovits_voice_after_send"]
     assert hook["metadata"]["hook"] == "send_service.after_send"
-    assert hook["metadata"]["mode"] == "observe"
+    assert hook["metadata"]["mode"] == "blocking"
+    assert hook["metadata"]["order"] == "late"
     assert hook["metadata"]["timeout_ms"] == 1000
+
+    inbound_hook = by_name["gpt_sovits_voice_capture_inbound"]
+    assert inbound_hook["metadata"]["hook"] == "chat.receive.after_process"
+    assert inbound_hook["metadata"]["mode"] == "blocking"
+    assert inbound_hook["metadata"]["order"] == "early"
+
+    command_hook = by_name["gpt_sovits_voice_discard_command_context"]
+    assert command_hook["metadata"]["hook"] == "chat.command.before_execute"
+    assert command_hook["metadata"]["mode"] == "blocking"
+    assert command_hook["metadata"]["order"] == "early"
+
+    reply_hook = by_name["gpt_sovits_voice_mark_replyer_turn"]
+    assert reply_hook["metadata"]["hook"] == "maisaka.reply.before_post_process"
+    assert reply_hook["metadata"]["mode"] == "blocking"
+    assert reply_hook["metadata"]["order"] == "late"
 
     for command_name in ["voice_status", "voice_test", "voice_reload"]:
         assert by_name[command_name]["metadata"]["permission"] == "operator"

@@ -1,18 +1,8 @@
 """GPT-SoVITS QQ 语音插件配置模型。"""
 
-from typing import List, Literal
+from typing import Dict, List, Literal
 
 from maibot_sdk import Field, PluginConfigBase
-
-
-_TRAINING_ROOT = (
-    "D:/MaiBot2/runtime/dracaene_voice_training/dracaene_mainline_v4_multimodal/"
-    "training/gpt_sovits/dracaene_mainline_v5_augmented_20260821a"
-)
-_DATASET_ROOT = (
-    "D:/MaiBot2/runtime/dracaene_voice_training/dracaene_mainline_v4_multimodal/"
-    "training/exports/dataset-59ec79811bed/reviewed"
-)
 
 
 class PluginSectionConfig(PluginConfigBase):
@@ -23,11 +13,11 @@ class PluginSectionConfig(PluginConfigBase):
     __ui_order__ = 0
 
     enabled: bool = Field(default=True, description="是否启用 GPT-SoVITS QQ 语音插件")
-    config_version: str = Field(default="1.0.0", description="配置版本")
+    config_version: str = Field(default="1.1.0", description="配置版本")
 
 
 class ProviderConfig(PluginConfigBase):
-    """GPT-SoVITS API 进程配置。"""
+    """GPT-SoVITS API 进程与运行时配置。"""
 
     __ui_label__ = "GPT-SoVITS 服务"
     __ui_icon__ = "server"
@@ -45,23 +35,6 @@ class ProviderConfig(PluginConfigBase):
         description="GPT-SoVITS 虚拟环境 Python 绝对路径",
     )
     api_script: str = Field(default="D:/GPT-SoVITS/api_v2.py", description="api_v2.py 绝对路径")
-    bind_host: str = Field(default="127.0.0.1", description="API 监听地址；仅允许本机回环地址")
-    port: int = Field(default=9880, ge=1, le=65535, description="API 监听端口")
-    startup_timeout_seconds: float = Field(default=180.0, ge=1.0, le=600.0, description="模型启动超时秒数")
-    request_timeout_seconds: float = Field(default=180.0, ge=1.0, le=600.0, description="单次 TTS 请求超时秒数")
-    health_timeout_seconds: float = Field(default=2.0, ge=0.2, le=30.0, description="API 健康探测超时秒数")
-
-
-class ModelConfig(PluginConfigBase):
-    """GPT 与 SoVITS 模型配置。"""
-
-    __ui_label__ = "语音模型"
-    __ui_icon__ = "brain-circuit"
-    __ui_order__ = 2
-
-    version: str = Field(default="v2ProPlus", description="GPT-SoVITS 模型版本")
-    device: str = Field(default="cuda", description="推理设备，例如 cuda 或 cpu")
-    is_half: bool = Field(default=True, description="是否使用半精度推理")
     bert_base_path: str = Field(
         default="D:/GPT-SoVITS/GPT_SoVITS/pretrained_models/chinese-roberta-wwm-ext-large",
         description="中文 BERT 模型目录",
@@ -70,46 +43,174 @@ class ModelConfig(PluginConfigBase):
         default="D:/GPT-SoVITS/GPT_SoVITS/pretrained_models/chinese-hubert-base",
         description="中文 HuBERT 模型目录",
     )
-    gpt_weights_path: str = Field(
-        default=f"{_TRAINING_ROOT}/weights/gpt/dracaene_mainline_v5_augmented_20260821a-e6.ckpt",
-        description="GPT 推理权重绝对路径",
+    device: str = Field(default="cuda", description="推理设备，例如 cuda、cuda:0 或 cpu")
+    is_half: bool = Field(default=True, description="是否使用半精度推理")
+    bind_host: str = Field(default="127.0.0.1", description="API 监听地址；仅允许本机回环地址")
+    port: int = Field(default=9880, ge=1, le=65535, description="API 监听端口")
+    startup_timeout_seconds: float = Field(default=180.0, ge=1.0, le=600.0, description="模型启动超时秒数")
+    request_timeout_seconds: float = Field(default=180.0, ge=1.0, le=600.0, description="单次 TTS 请求超时秒数")
+    health_timeout_seconds: float = Field(default=2.0, ge=0.2, le=30.0, description="API 健康探测超时秒数")
+
+
+class VoiceBundleConfig(PluginConfigBase):
+    """训练管线产出的语音包配置。"""
+
+    __ui_label__ = "语音包"
+    __ui_icon__ = "package-check"
+    __ui_order__ = 2
+
+    manifest_path: str = Field(
+        default=("D:/MaiBot2/runtime/gpt_sovits_voice/bundles/dracaene-v5-e6-s4/voice-bundle.json"),
+        description="语音包清单路径；推荐训练管线 strict v2，相对配置路径从插件目录解析",
     )
-    sovits_weights_path: str = Field(
-        default=f"{_TRAINING_ROOT}/weights/sovits/dracaene_mainline_v5_augmented_20260821a_e4_s140.pth",
-        description="SoVITS 推理权重绝对路径",
-    )
-    gpt_sha256: str = Field(
-        default="33b591a01e50bd2085bad548956da07891e423cc0de7f12e7bcd947d746eea13",
-        description="GPT 权重 SHA-256；留空则只检查文件存在",
-    )
-    sovits_sha256: str = Field(
-        default="ce3efa62a0c2731a05016a0b940bee4ac3a561f728fd4d831fbc66caddd267e9",
-        description="SoVITS 权重 SHA-256；留空则只检查文件存在",
+    verify_hashes: bool = Field(
+        default=True,
+        description="启动前校验权重和全部参考音频的 SHA-256；strict v2 始终强制校验",
     )
 
 
-class ReferenceConfig(PluginConfigBase):
-    """参考音频配置。"""
+class VoicePolicyConfig(PluginConfigBase):
+    """自然语音出现时机配置。"""
 
-    __ui_label__ = "参考音频"
-    __ui_icon__ = "mic-vocal"
+    __ui_label__ = "语音频率"
+    __ui_icon__ = "waves"
     __ui_order__ = 3
 
-    audio_path: str = Field(
+    mode: Literal["never", "appropriate", "requested", "frequency", "always"] = Field(
+        default="appropriate",
+        description="never 从不；appropriate 情景合适；requested 用户要求；frequency 按概率；always 总是",
+    )
+    frequency_probability: float = Field(
+        default=0.25,
+        ge=0.0,
+        le=1.0,
+        description="frequency 模式下每条最终回复触发语音的确定性概率",
+    )
+    expectation: str = Field(
         default=(
-            f"{_DATASET_ROOT}/neutral/conversational/"
-            "d9c467d9e768553be0a446b4b097c23fce1481c21ad9c561002bc8126339adf3.wav"
+            "语音应像自然聊天中的偶发表达：在问候、安慰、祝贺、亲密交流、角色扮演或情绪明显时使用；"
+            "普通事实说明、长列表、代码、链接和例行回执保持文字。"
         ),
-        description="参考音频绝对路径",
+        description="appropriate 模式的全局语音预期；会交给决策模型",
     )
-    prompt_text: str = Field(
-        default="韦琳娜，接下来能和我一起去下面的演练室，为后续的治疗做准备吗？",
-        description="参考音频对应的精确文本",
+    decision_model: str = Field(default="utils", description="MaiBot 模型任务名，用于情景与情绪分类")
+    decision_temperature: float = Field(default=0.0, ge=0.0, le=2.0, description="决策模型温度")
+    decision_max_tokens: int = Field(default=180, ge=32, le=1000, description="决策模型最大输出 token")
+    decision_timeout_seconds: float = Field(default=20.0, ge=1.0, le=120.0, description="单次决策超时秒数")
+    minimum_voice_confidence: float = Field(
+        default=0.65,
+        ge=0.0,
+        le=1.0,
+        description="appropriate 模式允许发语音的最低置信度",
     )
-    language: str = Field(default="zh", description="参考音频语言")
-    audio_sha256: str = Field(
-        default="cc0b90b9b1f02124835e3b43f0faff81943a15d55bedc44c92b4f5af8a68cb2c",
-        description="参考音频 SHA-256；留空则只检查文件存在",
+    context_ttl_seconds: float = Field(
+        default=300.0,
+        ge=10.0,
+        le=3600.0,
+        description="最近一条用户消息可用于语音决策的最长时间",
+    )
+    context_capacity: int = Field(default=512, ge=16, le=10000, description="最近用户消息缓存的聊天流数量")
+    reply_window_seconds: float = Field(
+        default=60.0,
+        ge=5.0,
+        le=300.0,
+        description="Replyer 候选与最终分段发送之间允许关联的时间窗口",
+    )
+    request_patterns: List[str] = Field(
+        default_factory=lambda: [
+            r"(?:用|发|来|改成|换成).{0,6}(?:语音|声音)(?:回复|回答|说)?",
+            r"(?:(?:请|麻烦|能否|可以).{0,4}(?:用)?(?:语音|声音)(?:回复|回答|说)(?:一下|吧|我)?|(?:语音|声音)(?:回复|回答|说)(?:一下|吧|我))",
+            r"(?:想|要|让我).{0,8}(?:听听|听到).{0,8}(?:你|妳)?(?:的)?声音",
+            r"(?:念|读|说).{0,8}(?:给我听|出来)",
+            r"(?:唱|哼|朗读|讲故事|耳语|悄悄说|大声说).{0,12}(?:给我听|一下|一段|吧)?",
+            r"\b(?:send|use|reply|respond|answer|speak|say|read)(?:\s+\w+){0,3}\s+(?:voice|audio|tts)\b",
+            r"\b(?:voice|audio|tts)\s+(?:reply|response|answer)\b",
+            r"\b(?:sing|whisper|read\s+aloud|tell\s+me\s+a\s+story)\b",
+        ],
+        description="requested 模式判定用户明确要求语音的正则表达式列表",
+    )
+    deny_patterns: List[str] = Field(
+        default_factory=lambda: [
+            r"(?:不要|别|无需|不用|禁止|停止).{0,8}(?:语音|声音|voice|tts)",
+            r"(?:语音|声音|voice|tts).{0,8}(?:不要|别|关掉|关闭|停止)",
+            r"(?:只|仅)(?:要|需|用)?(?:文字|打字)(?:回复|回答)?",
+            r"(?:文字|打字)(?:回复|回答)?(?:就好|即可|吧)",
+            r"别出声",
+            r"\b(?:no|without|disable|stop|turn\s+off)\s+(?:voice|audio|tts)\b",
+            r"\b(?:do\s+not|don.t)\s+(?:use|send|reply|respond|speak|say).{0,20}\b(?:voice|audio|tts)\b",
+            r"\b(?:voice|audio|tts)\s+(?:off|disabled?)\b",
+            r"\b(?:(?:text|typing)\s+only|only\s+(?:text|typing))\b",
+        ],
+        description="优先于 request_patterns 的拒绝语音正则表达式列表",
+    )
+
+
+class EmotionConfig(PluginConfigBase):
+    """参考音频 profile 的选择配置。"""
+
+    __ui_label__ = "情绪选择"
+    __ui_icon__ = "theater"
+    __ui_order__ = 4
+
+    mode: Literal["fixed", "auto"] = Field(
+        default="auto",
+        description="fixed 固定使用默认 profile；auto 根据上下文选择语音包中的 profile",
+    )
+    default_profile: str = Field(
+        default="neutral",
+        description="固定模式或自动分类置信度不足时的 profile；auto 模式下必须允许自动选择",
+    )
+    allowed_profiles: List[str] = Field(
+        default_factory=lambda: ["neutral", "happy", "sad"],
+        description="允许自动选择的语音包 profile；还会过滤语音包中 auto_enabled=false 的条目",
+    )
+    expectation: str = Field(
+        default="保持德蕾琪娜克制、温和的日常表达；只有语义明确时才使用强情绪，拿不准时选择 neutral。",
+        description="自动情绪分类预期；会与语音包内各 profile 描述一起交给决策模型",
+    )
+    minimum_confidence: float = Field(
+        default=0.60,
+        ge=0.0,
+        le=1.0,
+        description="自动情绪分类低于该置信度时使用 default_profile",
+    )
+
+
+class SceneConfig(PluginConfigBase):
+    """合成表达情景的选择配置。"""
+
+    __ui_label__ = "表达情景"
+    __ui_icon__ = "clapperboard"
+    __ui_order__ = 5
+
+    mode: Literal["fixed", "auto"] = Field(
+        default="auto",
+        description="fixed 固定使用默认情景；auto 与语音/情绪共用一次模型分类",
+    )
+    default_scene: Literal["speech", "singing", "audiobook", "asmr", "stage"] = Field(
+        default="speech",
+        description="固定模式或自动分类置信度不足时使用的情景",
+    )
+    allowed_scenes: List[str] = Field(
+        default_factory=lambda: ["speech", "audiobook", "asmr", "stage"],
+        description="允许自动选择的情景；singing 默认排除，因为文本 TTS 不会生成旋律",
+    )
+    expectation: str = Field(
+        default=(
+            "普通对话使用 speech；连续叙事或较长朗读使用 audiobook；明确要求轻声、耳语或亲密低语时使用 "
+            "asmr；戏剧化、宣告或舞台表演语气使用 stage。singing 只在用户明确要求且确有合适参考时使用。"
+        ),
+        description="自动情景分类预期；与各情景的固定能力说明一起交给决策模型",
+    )
+    minimum_confidence: float = Field(
+        default=0.60,
+        ge=0.0,
+        le=1.0,
+        description="自动情景分类低于该置信度时使用 default_scene",
+    )
+    reference_profiles: Dict[str, str] = Field(
+        default_factory=dict,
+        description="可选的情景到语音包参考 profile 映射；语音包 rendering 映射优先于此处",
     )
 
 
@@ -118,7 +219,7 @@ class InferenceConfig(PluginConfigBase):
 
     __ui_label__ = "推理参数"
     __ui_icon__ = "sliders-horizontal"
-    __ui_order__ = 4
+    __ui_order__ = 6
 
     text_language: str = Field(default="zh", description="待合成文本语言")
     top_k: int = Field(default=20, ge=1, le=100, description="Top-K 采样")
@@ -135,22 +236,43 @@ class InferenceConfig(PluginConfigBase):
     repetition_penalty: float = Field(default=1.35, ge=0.1, le=3.0, description="重复惩罚")
 
 
+class SoXConfig(PluginConfigBase):
+    """SoX 场景母带处理配置。"""
+
+    enabled: bool = Field(default=False, description="在 GPT-SoVITS 合成后、QQ 投递前应用固定场景母带")
+    binary: str = Field(default="sox", description="SoX 或 SoX_ng 可执行文件名/绝对路径")
+    output_bits: Literal[16, 24] = Field(default=16, description="SoX 输出位深")
+    profile_override: Literal["auto", "speech", "singing", "audiobook", "asmr", "stage"] = Field(
+        default="auto",
+        description="auto 跟随表达情景；其他值用于诊断性固定母带 profile",
+    )
+
+
+class PostprocessConfig(PluginConfigBase):
+    """合成后处理配置。"""
+
+    __ui_label__ = "音频后处理"
+    __ui_icon__ = "audio-waveform"
+    __ui_order__ = 7
+
+    sox: SoXConfig = Field(default_factory=SoXConfig)
+
+
 class DeliveryConfig(PluginConfigBase):
     """自动语音投递配置。"""
 
     __ui_label__ = "QQ 语音投递"
     __ui_icon__ = "message-circle-more"
-    __ui_order__ = 5
+    __ui_order__ = 8
 
-    auto_voice: bool = Field(default=True, description="为成功发送的 QQ 文本补发语音")
-    platforms: List[str] = Field(default_factory=lambda: ["qq"], description="启用自动语音的平台列表")
+    platforms: List[str] = Field(default_factory=lambda: ["qq"], description="启用自然语音的平台列表")
     transport: Literal["voiceurl", "base64"] = Field(
         default="voiceurl",
         description="语音传输方式：本机 NapCat 使用 voiceurl，跨主机部署使用 base64",
     )
     min_text_length: int = Field(default=1, ge=1, le=100, description="自动合成的最短文本长度")
     max_text_length: int = Field(default=500, ge=1, le=5000, description="自动合成的最长文本长度")
-    queue_capacity: int = Field(default=8, ge=1, le=100, description="后台 TTS 队列容量")
+    queue_capacity: int = Field(default=8, ge=1, le=100, description="后台策略与 TTS 队列容量")
     dedupe_capacity: int = Field(default=512, ge=16, le=10000, description="出站消息去重记录容量")
     max_audio_bytes: int = Field(
         default=10_000_000,
@@ -171,7 +293,10 @@ class GPTSoVITSVoicePluginConfig(PluginConfigBase):
 
     plugin: PluginSectionConfig = Field(default_factory=PluginSectionConfig)
     provider: ProviderConfig = Field(default_factory=ProviderConfig)
-    model: ModelConfig = Field(default_factory=ModelConfig)
-    reference: ReferenceConfig = Field(default_factory=ReferenceConfig)
+    bundle: VoiceBundleConfig = Field(default_factory=VoiceBundleConfig)
+    policy: VoicePolicyConfig = Field(default_factory=VoicePolicyConfig)
+    emotion: EmotionConfig = Field(default_factory=EmotionConfig)
+    scene: SceneConfig = Field(default_factory=SceneConfig)
     inference: InferenceConfig = Field(default_factory=InferenceConfig)
+    postprocess: PostprocessConfig = Field(default_factory=PostprocessConfig)
     delivery: DeliveryConfig = Field(default_factory=DeliveryConfig)

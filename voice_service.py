@@ -16,7 +16,10 @@ import wave
 
 from aiohttp import ClientError, ClientSession, ClientTimeout
 
-from .config_models import InferenceConfig, ModelConfig, ProviderConfig, ReferenceConfig
+from .config_models import InferenceConfig, ProviderConfig, SoXConfig
+from .voice_bundle import VoiceBundle, VoiceReference
+from .voice_postprocess import SoXPostprocessor
+from .voice_scenes import apply_scene
 
 
 class GPTSoVITSError(RuntimeError):
@@ -55,7 +58,7 @@ def message_has_voice_component(message: Dict[str, Any]) -> bool:
 
 def build_tts_request(
     text: str,
-    reference: ReferenceConfig,
+    reference: VoiceReference,
     inference: InferenceConfig,
 ) -> Dict[str, Any]:
     """构造 api_v2.py 的确定性 WAV 推理请求。"""
@@ -63,7 +66,7 @@ def build_tts_request(
     return {
         "text": text,
         "text_lang": inference.text_language,
-        "ref_audio_path": str(Path(reference.audio_path).resolve()),
+        "ref_audio_path": str(reference.audio_path),
         "aux_ref_audio_paths": [],
         "prompt_text": reference.prompt_text,
         "prompt_lang": reference.language,
@@ -113,9 +116,7 @@ def validate_wav_bytes(audio_bytes: bytes, max_audio_bytes: int) -> Tuple[int, i
         raise GPTSoVITSError(f"WAV 使用了不支持的压缩类型: {compression_type}")
     expected_frame_bytes = channels * sample_width * frame_count
     if len(frame_bytes) != expected_frame_bytes:
-        raise GPTSoVITSError(
-            f"WAV 帧数据被截断: expected={expected_frame_bytes}, actual={len(frame_bytes)}"
-        )
+        raise GPTSoVITSError(f"WAV 帧数据被截断: expected={expected_frame_bytes}, actual={len(frame_bytes)}")
     return channels, sample_rate, frame_count
 
 
@@ -140,12 +141,22 @@ def _file_sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-def _validate_file(path_text: str, label: str, expected_sha256: str = "") -> Path:
+def _validate_file(
+    path_value: str | Path,
+    label: str,
+    expected_sha256: str = "",
+    expected_bytes: int = 0,
+) -> Path:
     """校验必需文件及可选 SHA-256。"""
 
-    path = Path(path_text).expanduser().resolve()
+    path = Path(path_value).expanduser().resolve()
     if not path.is_file():
         raise GPTSoVITSError(f"{label}不存在或不是文件: {path}")
+
+    if expected_bytes > 0:
+        actual_bytes = path.stat().st_size
+        if actual_bytes != expected_bytes:
+            raise GPTSoVITSError(f"{label}大小不匹配: expected={expected_bytes}, actual={actual_bytes}, path={path}")
 
     normalized_hash = expected_sha256.strip().lower()
     if normalized_hash:
@@ -159,8 +170,8 @@ def _validate_file(path_text: str, label: str, expected_sha256: str = "") -> Pat
 
 def validate_assets(
     provider: ProviderConfig,
-    model: ModelConfig,
-    reference: ReferenceConfig,
+    bundle: VoiceBundle,
+    verify_hashes: bool,
 ) -> Dict[str, Path]:
     """在启动 API 前验证仓库、运行时、模型与参考音频。"""
 
@@ -173,27 +184,44 @@ def validate_assets(
 
     python_path = _validate_file(provider.python_path, "GPT-SoVITS Python")
     api_script = _validate_file(provider.api_script, "GPT-SoVITS api_v2.py")
-    gpt_path = _validate_file(model.gpt_weights_path, "GPT 权重", model.gpt_sha256)
-    sovits_path = _validate_file(model.sovits_weights_path, "SoVITS 权重", model.sovits_sha256)
-    reference_path = _validate_file(reference.audio_path, "参考音频", reference.audio_sha256)
+    model = bundle.model
+    gpt_path = _validate_file(
+        model.gpt_path,
+        "GPT 权重",
+        model.gpt_sha256 if verify_hashes else "",
+        model.gpt_bytes,
+    )
+    sovits_path = _validate_file(
+        model.sovits_path,
+        "SoVITS 权重",
+        model.sovits_sha256 if verify_hashes else "",
+        model.sovits_bytes,
+    )
 
-    bert_path = Path(model.bert_base_path).expanduser().resolve()
-    hubert_path = Path(model.cnhuhbert_base_path).expanduser().resolve()
+    bert_path = Path(provider.bert_base_path).expanduser().resolve()
+    hubert_path = Path(provider.cnhuhbert_base_path).expanduser().resolve()
     if not bert_path.is_dir():
         raise GPTSoVITSError(f"BERT 模型目录不存在: {bert_path}")
     if not hubert_path.is_dir():
         raise GPTSoVITSError(f"HuBERT 模型目录不存在: {hubert_path}")
 
-    return {
+    assets = {
         "repository": repository_path,
         "python": python_path,
         "api_script": api_script,
         "gpt": gpt_path,
         "sovits": sovits_path,
-        "reference": reference_path,
         "bert": bert_path,
         "hubert": hubert_path,
     }
+    for profile_name, reference in bundle.profiles.items():
+        assets[f"reference:{profile_name}"] = _validate_file(
+            reference.audio_path,
+            f"参考音频 profile={profile_name}",
+            reference.audio_sha256 if verify_hashes else "",
+            reference.audio_bytes,
+        )
+    return assets
 
 
 class GPTSoVITSService:
@@ -202,20 +230,25 @@ class GPTSoVITSService:
     def __init__(
         self,
         provider: ProviderConfig,
-        model: ModelConfig,
-        reference: ReferenceConfig,
+        bundle: VoiceBundle,
         inference: InferenceConfig,
+        verify_hashes: bool,
         runtime_dir: Path,
         data_dir: Path,
         logger: logging.Logger,
+        postprocess: Optional[SoXConfig] = None,
     ) -> None:
         self.provider = provider.model_copy(deep=True)
-        self.model = model.model_copy(deep=True)
-        self.reference = reference.model_copy(deep=True)
+        self.bundle = bundle
         self.inference = inference.model_copy(deep=True)
+        self.verify_hashes = verify_hashes or bundle.strict_contract
         self.runtime_dir = runtime_dir.resolve()
         self.data_dir = data_dir.resolve()
         self.logger = logger
+        self.postprocess = (postprocess or SoXConfig()).model_copy(deep=True)
+        self._postprocessor = (
+            SoXPostprocessor(self.postprocess, self.runtime_dir, self.logger) if self.postprocess.enabled else None
+        )
         self._session: Optional[ClientSession] = None
         self._process: Optional[asyncio.subprocess.Process] = None
         self._process_log: Optional[BinaryIO] = None
@@ -266,8 +299,8 @@ class GPTSoVITSService:
                 self._assets = await asyncio.to_thread(
                     validate_assets,
                     self.provider,
-                    self.model,
-                    self.reference,
+                    self.bundle,
+                    self.verify_hashes,
                 )
 
             if await self.probe_ready():
@@ -307,10 +340,10 @@ class GPTSoVITSService:
             "custom": {
                 "bert_base_path": self._assets["bert"].as_posix(),
                 "cnhuhbert_base_path": self._assets["hubert"].as_posix(),
-                "device": self.model.device,
-                "is_half": self.model.is_half,
+                "device": self.provider.device,
+                "is_half": self.provider.is_half,
                 "t2s_weights_path": self._assets["gpt"].as_posix(),
-                "version": self.model.version,
+                "version": self.bundle.model.version,
                 "vits_weights_path": self._assets["sovits"].as_posix(),
             }
         }
@@ -400,18 +433,27 @@ class GPTSoVITSService:
                     raise GPTSoVITSError(f"复用服务切换权重失败: {endpoint} HTTP {response.status}: {body[:500]}")
         self.logger.warning("正在复用共享 GPT-SoVITS API，已将其全局权重切换为本插件模型: %s", self.base_url)
 
-    async def synthesize(self, text: str, max_audio_bytes: int) -> bytes:
+    async def synthesize(
+        self,
+        text: str,
+        max_audio_bytes: int,
+        profile_name: str,
+        scene: str = "speech",
+    ) -> bytes:
         """串行调用 /tts 并返回已校验的 WAV。"""
 
         normalized_text = text.strip()
         if not normalized_text:
             raise GPTSoVITSError("待合成文本为空")
+        reference = self.bundle.require_profile(profile_name)
 
         async with self._inference_lock:
             await self.ensure_ready()
             session = await self._get_session()
             timeout = ClientTimeout(total=self.provider.request_timeout_seconds)
-            request_payload = build_tts_request(normalized_text, self.reference, self.inference)
+            inference = self.bundle.apply_profile_sampling(self.inference, profile_name)
+            inference = apply_scene(inference, scene)
+            request_payload = build_tts_request(normalized_text, reference, inference)
             try:
                 async with session.post(
                     f"{self.base_url}/tts",
@@ -429,8 +471,19 @@ class GPTSoVITSService:
                 raise GPTSoVITSError(f"GPT-SoVITS /tts 请求失败: {exc}") from exc
 
             channels, sample_rate, frame_count = validate_wav_bytes(audio_bytes, max_audio_bytes)
+            mastering_scene = self.postprocess.profile_override
+            if self._postprocessor is not None:
+                audio_bytes = await self._postprocessor.process(
+                    audio_bytes,
+                    scene if mastering_scene == "auto" else mastering_scene,
+                    max_audio_bytes,
+                )
+                channels, sample_rate, frame_count = validate_wav_bytes(audio_bytes, max_audio_bytes)
             self.logger.info(
-                "TTS 合成完成: chars=%s bytes=%s channels=%s sample_rate=%s frames=%s",
+                "TTS 合成完成: profile=%s scene=%s sox=%s chars=%s bytes=%s channels=%s sample_rate=%s frames=%s",
+                reference.name,
+                scene,
+                self._postprocessor is not None,
                 len(normalized_text),
                 len(audio_bytes),
                 channels,
@@ -450,8 +503,8 @@ class GPTSoVITSService:
                     self._assets = await asyncio.to_thread(
                         validate_assets,
                         self.provider,
-                        self.model,
-                        self.reference,
+                        self.bundle,
+                        self.verify_hashes,
                     )
                 await self._configure_reused_service()
                 self._reused_service_configured = True
@@ -471,20 +524,46 @@ class GPTSoVITSService:
         """终止并回收自有 API 进程。"""
 
         process = self._process
-        self._process = None
         self._reused_service_configured = False
         if process is None:
             self._close_process_log()
             return
+
+        cleanup_task = asyncio.create_task(self._terminate_owned_process(process))
+        try:
+            await asyncio.shield(cleanup_task)
+        except asyncio.CancelledError:
+            # Host 取消卸载任务时，继续等待已启动的回收流程，避免遗留占用端口/CUDA 的子进程。
+            try:
+                await cleanup_task
+            except Exception:
+                self.logger.exception("卸载取消期间 GPT-SoVITS API 回收失败，保留进程句柄供后续重试")
+            raise
+        finally:
+            if process.returncode is not None and self._process is process:
+                self._process = None
+                self.logger.info(
+                    "已关闭专用 GPT-SoVITS API: pid=%s returncode=%s",
+                    process.pid,
+                    process.returncode,
+                )
+                self._close_process_log()
+
+    async def _terminate_owned_process(self, process: asyncio.subprocess.Process) -> None:
+        """请求进程退出，超时后强制结束，并等待操作系统确认退出。"""
+
         if process.returncode is None:
             process.terminate()
             try:
-                await asyncio.wait_for(process.wait(), timeout=10.0)
+                # Host 只给 Runner 约 5 秒完成 shutdown；必须在此之前升级为强制结束，
+                # 否则模型仍在 CUDA 初始化时可能被 Host 先杀掉 Runner，留下占用端口的子进程。
+                await asyncio.wait_for(process.wait(), 2.0)
             except TimeoutError:
-                process.kill()
-                await process.wait()
-        self.logger.info("已关闭专用 GPT-SoVITS API: pid=%s returncode=%s", process.pid, process.returncode)
-        self._close_process_log()
+                if process.returncode is None:
+                    process.kill()
+                    await asyncio.wait_for(process.wait(), 1.0)
+        if process.returncode is None:
+            raise GPTSoVITSError(f"GPT-SoVITS API 退出状态未确认: pid={process.pid}")
 
     def _close_process_log(self) -> None:
         """关闭子进程日志文件句柄。"""

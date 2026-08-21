@@ -1,0 +1,3 @@
+[submodule "training/voice-dataset-pipeline"]
+	path = training/voice-dataset-pipeline
+	url = https://github.com/DogTwoMey/voice-dataset-pipeline.git

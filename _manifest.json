@@ -1,8 +1,8 @@
 {
   "manifest_version": 2,
-  "version": "1.0.0",
+  "version": "1.1.0",
   "name": "GPT-SoVITS QQ 语音",
-  "description": "将 MaiBot 成功发送到 QQ 的最终文本交给本地 GPT-SoVITS 模型合成，并通过 NapCat 补发 QQ 语音。",
+  "description": "按聊天情景、用户请求或可调频率，将 Replyer 最终文本交给本地 GPT-SoVITS，可选情绪场景与 SoX 母带，并通过 NapCat 自然补发 QQ 语音。",
   "author": {
     "name": "MeyLin",
     "url": "https://github.com/DogTwoMey"
@@ -30,7 +30,8 @@
     }
   ],
   "capabilities": [
-    "send.custom"
+    "send.custom",
+    "llm.generate"
   ],
   "i18n": {
     "default_locale": "zh-CN",

@@ -2,7 +2,7 @@
 
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 import asyncio
 import base64
@@ -19,9 +19,7 @@ class FakeSend:
         self.text_calls: List[Dict[str, Any]] = []
 
     async def custom(self, custom_type: str, data: Any, stream_id: str, **kwargs: Any) -> bool:
-        self.custom_calls.append(
-            {"custom_type": custom_type, "data": data, "stream_id": stream_id, "kwargs": kwargs}
-        )
+        self.custom_calls.append({"custom_type": custom_type, "data": data, "stream_id": stream_id, "kwargs": kwargs})
         return True
 
     async def text(self, text: str, stream_id: str, **kwargs: Any) -> bool:
@@ -36,26 +34,96 @@ class FakeService:
         self.audio = audio
         self.calls: List[Dict[str, Any]] = []
 
-    async def synthesize(self, text: str, max_audio_bytes: int) -> bytes:
-        self.calls.append({"text": text, "max_audio_bytes": max_audio_bytes})
+    async def synthesize(
+        self,
+        text: str,
+        max_audio_bytes: int,
+        profile_name: str,
+        scene: str = "speech",
+    ) -> bytes:
+        self.calls.append(
+            {
+                "text": text,
+                "max_audio_bytes": max_audio_bytes,
+                "profile_name": profile_name,
+                "scene": scene,
+            }
+        )
         return self.audio
+
+
+class BlockingService(FakeService):
+    """允许测试在推理期间切换配置代次。"""
+
+    def __init__(self, audio: bytes) -> None:
+        super().__init__(audio)
+        self.started = asyncio.Event()
+        self.release = asyncio.Event()
+        self.closed = False
+
+    async def synthesize(
+        self,
+        text: str,
+        max_audio_bytes: int,
+        profile_name: str,
+        scene: str = "speech",
+    ) -> bytes:
+        self.started.set()
+        await self.release.wait()
+        return await super().synthesize(text, max_audio_bytes, profile_name, scene)
+
+    async def close(self) -> None:
+        self.closed = True
+
+
+class ReloadService(FakeService):
+    """允许测试配置重建的预热发布门与失败路径。"""
+
+    def __init__(self, failure: Optional[Exception] = None) -> None:
+        super().__init__(b"RIFF" + b"\x00" * 64)
+        self.failure = failure
+        self.started = asyncio.Event()
+        self.release = asyncio.Event()
+        self.closed = False
+
+    async def ensure_ready(self) -> None:
+        self.started.set()
+        if self.failure is not None:
+            raise self.failure
+        await self.release.wait()
+
+    async def close(self) -> None:
+        self.closed = True
 
 
 def _make_context(tmp_path: Path) -> Any:
     """构造满足插件测试所需的最小上下文。"""
 
     capability_calls: List[Dict[str, Any]] = []
+    llm_calls: List[Dict[str, Any]] = []
 
     async def call_capability(capability: str, **kwargs: Any) -> bool:
         capability_calls.append({"capability": capability, "kwargs": kwargs})
         return True
 
+    async def generate(**kwargs: Any) -> Dict[str, Any]:
+        llm_calls.append(kwargs)
+        return {
+            "success": True,
+            "response": (
+                '{"speak":true,"voice_confidence":0.9,"profile":"neutral","emotion_confidence":0.9,'
+                '"scene":"speech","scene_confidence":0.9,"reason":"适合"}'
+            ),
+        }
+
     return SimpleNamespace(
         paths=SimpleNamespace(data_dir=tmp_path / "data", runtime_dir=tmp_path / "runtime"),
         logger=logging.getLogger("gpt-sovits-voice-test"),
         send=FakeSend(),
+        llm=SimpleNamespace(generate=generate),
         call_capability=call_capability,
         capability_calls=capability_calls,
+        llm_calls=llm_calls,
     )
 
 
@@ -67,7 +135,64 @@ def _prepare_plugin(plugin_module: Any, tmp_path: Path) -> Any:
     plugin._set_context(_make_context(tmp_path))
     plugin._queue = asyncio.Queue()
     plugin._service_guard = asyncio.Lock()
+    bundle_module = __import__(f"{plugin_module.__name__}.voice_bundle", fromlist=["voice_bundle"])
+    policy_module = __import__(f"{plugin_module.__name__}.voice_policy", fromlist=["voice_policy"])
+    profiles = {
+        name: bundle_module.VoiceReference(
+            name=name,
+            description=name,
+            auto_enabled=True,
+            audio_path=tmp_path / f"{name}.wav",
+            audio_sha256="0" * 64,
+            audio_bytes=1,
+            prompt_text=name,
+            language="zh",
+        )
+        for name in ["neutral", "happy", "sad"]
+    }
+    plugin._bundle = bundle_module.VoiceBundle(
+        bundle_id="test",
+        display_name="test",
+        manifest_path=tmp_path / "voice-bundle.json",
+        model=bundle_module.VoiceModel(
+            version="v2ProPlus",
+            gpt_path=tmp_path / "gpt.ckpt",
+            gpt_sha256="0" * 64,
+            gpt_bytes=1,
+            sovits_path=tmp_path / "sovits.pth",
+            sovits_sha256="0" * 64,
+            sovits_bytes=1,
+        ),
+        default_profile="neutral",
+        profiles=profiles,
+    )
+    plugin._policy = policy_module.VoicePolicy(
+        plugin.config.policy,
+        plugin.config.emotion,
+        plugin._bundle,
+        plugin.ctx.llm.generate,
+        plugin.config.scene,
+    )
+    plugin._turn_correlator = policy_module.TurnCorrelator(300.0, 60.0, 512)
     return plugin
+
+
+async def _mark_replyer_turn(plugin: Any, user_text: str = "你好") -> None:
+    """模拟用户入站以及 Replyer 即将发送最终回复。"""
+
+    await plugin.handle_inbound_context(
+        message={
+            "platform": "qq",
+            "session_id": "stream-1",
+            "message_id": "incoming-1",
+            "raw_message": [{"type": "text", "data": user_text}],
+        }
+    )
+    await plugin.handle_before_reply_post_process(
+        response="候选回复",
+        session_id="stream-1",
+        reply_message_id="incoming-1",
+    )
 
 
 @pytest.mark.asyncio
@@ -75,6 +200,16 @@ async def test_after_send_enqueues_only_successful_qq_text(plugin_module: Any, t
     """失败发送、非 QQ 和语音消息均不进入 TTS 队列。"""
 
     plugin = _prepare_plugin(plugin_module, tmp_path)
+    plugin.config.policy.mode = "always"
+    plugin.config.emotion.mode = "fixed"
+    plugin._policy = plugin_module.VoicePolicy(
+        plugin.config.policy,
+        plugin.config.emotion,
+        plugin._bundle,
+        plugin.ctx.llm.generate,
+        plugin.config.scene,
+    )
+    await _mark_replyer_turn(plugin)
     qq_text = {
         "platform": "qq",
         "session_id": "stream-1",
@@ -90,7 +225,12 @@ async def test_after_send_enqueues_only_successful_qq_text(plugin_module: Any, t
     )
     assert plugin._queue.empty()
 
-    await plugin.handle_after_send(message=qq_text, sent=True, typing=True)
+    await plugin.handle_after_send(
+        message=qq_text,
+        sent=True,
+        typing=False,
+        reply_message_id="incoming-1",
+    )
     job = plugin._queue.get_nowait()
     assert job.text == "最终回复"
     assert job.stream_id == "stream-1"
@@ -101,6 +241,16 @@ async def test_after_send_deduplicates_message_id(plugin_module: Any, tmp_path: 
     """同一平台、会话和消息 ID 只合成一次。"""
 
     plugin = _prepare_plugin(plugin_module, tmp_path)
+    plugin.config.policy.mode = "always"
+    plugin.config.emotion.mode = "fixed"
+    plugin._policy = plugin_module.VoicePolicy(
+        plugin.config.policy,
+        plugin.config.emotion,
+        plugin._bundle,
+        plugin.ctx.llm.generate,
+        plugin.config.scene,
+    )
+    await _mark_replyer_turn(plugin)
     message = {
         "platform": "qq",
         "session_id": "stream-1",
@@ -108,8 +258,13 @@ async def test_after_send_deduplicates_message_id(plugin_module: Any, tmp_path: 
         "raw_message": [{"type": "text", "data": "不要重复"}],
     }
 
-    await plugin.handle_after_send(message=message, sent=True)
-    await plugin.handle_after_send(message=message, sent=True)
+    await plugin.handle_after_send(message=message, sent=True, reply_message_id="incoming-1")
+    await plugin.handle_after_send(
+        message=message,
+        sent=True,
+        typing=True,
+        reply_message_id="incoming-1",
+    )
 
     assert plugin._queue.qsize() == 1
 
@@ -139,7 +294,10 @@ async def test_voiceurl_delivery_uses_absolute_file_uri(plugin_module: Any, tmp_
     plugin._service = fake_service
     job = plugin_module.VoiceJob("stream-1", "你好", "message-1", "test")
 
-    await plugin._synthesize_and_send(job)
+    await plugin._synthesize_and_send(
+        job,
+        plugin_module.VoiceDecision(True, "neutral", "test", 1.0, 1.0, "speech", 1.0),
+    )
 
     call = plugin.ctx.send.custom_calls[0]
     assert call["custom_type"] == "voiceurl"
@@ -166,7 +324,10 @@ async def test_base64_delivery_uses_voice_component(plugin_module: Any, tmp_path
     plugin._service = fake_service
     job = plugin_module.VoiceJob("stream-1", "你好", "message-1", "test")
 
-    await plugin._synthesize_and_send(job)
+    await plugin._synthesize_and_send(
+        job,
+        plugin_module.VoiceDecision(True, "neutral", "test", 1.0, 1.0, "speech", 1.0),
+    )
 
     call = plugin.ctx.capability_calls[0]
     assert call["capability"] == "send.custom"
@@ -221,3 +382,287 @@ async def test_closing_plugin_rejects_new_background_restart(plugin_module: Any,
     assert task.cancelled()
     assert started is False
     assert plugin._service is None
+
+
+@pytest.mark.asyncio
+async def test_reply_segments_reuse_one_policy_decision(plugin_module: Any, tmp_path: Path) -> None:
+    """同一 Replyer 逻辑回合的多个可见分段只调用一次分类模型。"""
+
+    plugin = _prepare_plugin(plugin_module, tmp_path)
+    first = plugin_module.VoiceJob(
+        "stream-1",
+        "第一段",
+        "message-1",
+        "replyer",
+        turn_id="turn-1",
+        user_text="我通过考试了",
+        decision_text="第一段。第二段。",
+    )
+    second = plugin_module.VoiceJob(
+        "stream-1",
+        "第二段",
+        "message-2",
+        "replyer",
+        turn_id="turn-1",
+        user_text="我通过考试了",
+        decision_text="第一段。第二段。",
+    )
+
+    first_decision = await plugin._decision_for_job(first)
+    second_decision = await plugin._decision_for_job(second)
+
+    assert first_decision is second_decision
+    assert len(plugin.ctx.llm_calls) == 1
+    assert "第一段。第二段。" in plugin.ctx.llm_calls[0]["prompt"]
+
+
+@pytest.mark.asyncio
+async def test_command_hook_discards_only_the_matching_inbound_context(
+    plugin_module: Any,
+    tmp_path: Path,
+) -> None:
+    """命令识别晚于入站 Hook 时，按消息 ID 清除命令文本而非整条聊天流。"""
+
+    plugin = _prepare_plugin(plugin_module, tmp_path)
+    command_message = {
+        "platform": "qq",
+        "session_id": "stream-1",
+        "message_id": "command-1",
+        "raw_message": [{"type": "text", "data": "/voice_test 请发语音"}],
+    }
+    await plugin.handle_inbound_context(message=command_message)
+    await plugin.handle_command_before_execute(message=command_message)
+    await plugin.handle_before_reply_post_process(
+        response="命令之后的 Replyer 回复",
+        session_id="stream-1",
+        reply_message_id="command-1",
+    )
+
+    context = plugin._turn_correlator.accept_sent(
+        "stream-1",
+        "command-1",
+        False,
+        message_id="reply-after-command",
+    )
+
+    assert context is not None
+    assert context.user_text == ""
+
+
+@pytest.mark.asyncio
+async def test_disabling_plugin_drops_queued_and_inflight_old_epoch_jobs(
+    plugin_module: Any,
+    tmp_path: Path,
+) -> None:
+    """配置切为禁用后，旧队列和已经在推理的任务都不能再投递 QQ 语音。"""
+
+    plugin = _prepare_plugin(plugin_module, tmp_path)
+    plugin.config.policy.mode = "always"
+    plugin.config.emotion.mode = "fixed"
+    service = BlockingService(b"RIFF" + b"\x00" * 64)
+    plugin._service = service
+    plugin._worker_task = asyncio.create_task(plugin._voice_worker())
+    first = plugin_module.VoiceJob("stream-1", "第一条", "message-1", "replyer")
+    second = plugin_module.VoiceJob("stream-1", "第二条", "message-2", "replyer")
+    assert plugin._enqueue_job(first) is True
+    await service.started.wait()
+    assert plugin._enqueue_job(second) is True
+
+    plugin.config.plugin.enabled = False
+    await plugin.on_config_update("self", {}, "1.1.0")
+    service.release.set()
+    await plugin._queue.join()
+    await asyncio.gather(*list(plugin._background_tasks), return_exceptions=True)
+
+    assert plugin._queue.empty()
+    assert service.closed is True
+    assert plugin.ctx.send.custom_calls == []
+    assert plugin.ctx.capability_calls == []
+
+    plugin._worker_task.cancel()
+    await asyncio.gather(plugin._worker_task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_enabled_config_reload_publishes_new_epoch_only_after_prewarm(
+    plugin_module: Any,
+    tmp_path: Path,
+) -> None:
+    """enabled→enabled 热更新在新服务验证完成前保持关闭门，随后原子发布新代次。"""
+
+    plugin = _prepare_plugin(plugin_module, tmp_path)
+    old_service = BlockingService(b"RIFF" + b"\x00" * 64)
+    new_service = ReloadService()
+    plugin._service = old_service
+    plugin._load_bundle = lambda: plugin._bundle
+    plugin._build_policy = lambda bundle: plugin._policy
+    plugin._build_turn_correlator = lambda: plugin._turn_correlator
+    plugin._build_service = lambda bundle: new_service
+
+    await plugin.on_config_update("self", {}, "1.1.0")
+    reload_tasks = list(plugin._background_tasks)
+    await new_service.started.wait()
+
+    assert plugin._config_reload_pending is True
+    assert plugin._active_config_epoch == 0
+    assert old_service.closed is True
+    assert plugin._enqueue_job(plugin_module.VoiceJob("stream-1", "旧任务", "old", "replyer")) is False
+
+    new_service.release.set()
+    await asyncio.gather(*reload_tasks)
+
+    assert plugin._config_reload_pending is False
+    assert plugin._active_config_epoch == 1
+    assert plugin._service is new_service
+    assert plugin._enqueue_job(plugin_module.VoiceJob("stream-1", "新任务", "new", "replyer", config_epoch=1)) is True
+
+
+@pytest.mark.asyncio
+async def test_rapid_config_update_cancels_stale_prewarm_before_starting_latest(
+    plugin_module: Any,
+    tmp_path: Path,
+) -> None:
+    """连续更新会立即回收旧 target，最新代次不等待旧模型 180 秒启动超时。"""
+
+    plugin = _prepare_plugin(plugin_module, tmp_path)
+    plugin._service = BlockingService(b"RIFF" + b"\x00" * 64)
+    stale_service = ReloadService()
+    latest_service = ReloadService()
+    services = iter([stale_service, latest_service])
+    plugin._load_bundle = lambda: plugin._bundle
+    plugin._build_policy = lambda bundle: plugin._policy
+    plugin._build_turn_correlator = lambda: plugin._turn_correlator
+    plugin._build_service = lambda bundle: next(services)
+
+    await plugin.on_config_update("self", {}, "1.1.0")
+    stale_task = plugin._config_reload_task
+    assert stale_task is not None
+    await stale_service.started.wait()
+
+    await plugin.on_config_update("self", {}, "1.1.0")
+    latest_task = plugin._config_reload_task
+    assert latest_task is not None and latest_task is not stale_task
+    await asyncio.wait_for(latest_service.started.wait(), 1.0)
+
+    assert stale_service.closed is True
+    assert stale_task.cancelled()
+    assert plugin._config_reload_pending is True
+
+    latest_service.release.set()
+    await asyncio.gather(stale_task, latest_task, return_exceptions=True)
+
+    assert plugin._service is latest_service
+    assert plugin._active_config_epoch == 2
+    assert plugin._config_reload_pending is False
+
+
+@pytest.mark.asyncio
+async def test_config_update_cancels_initial_load_prewarm_before_rebuild(
+    plugin_module: Any,
+    tmp_path: Path,
+) -> None:
+    """加载期旧模型仍在预热时，配置更新应先取消它再启动新代次。"""
+
+    plugin = _prepare_plugin(plugin_module, tmp_path)
+    initial_service = ReloadService()
+    latest_service = ReloadService()
+    plugin._service = initial_service
+    plugin._load_bundle = lambda: plugin._bundle
+    plugin._build_policy = lambda bundle: plugin._policy
+    plugin._build_turn_correlator = lambda: plugin._turn_correlator
+    plugin._build_service = lambda bundle: latest_service
+
+    plugin._schedule_initial_prewarm()
+    initial_prewarm = plugin._prewarm_task
+    assert initial_prewarm is not None
+    await initial_service.started.wait()
+
+    await plugin.on_config_update("self", {}, "1.1.0")
+    reload_task = plugin._config_reload_task
+    assert reload_task is not None
+    await asyncio.wait_for(latest_service.started.wait(), 1.0)
+
+    assert initial_prewarm.cancelled()
+    assert initial_service.closed is True
+    assert plugin._prewarm_task is None
+    assert plugin._config_reload_pending is True
+
+    latest_service.release.set()
+    await reload_task
+
+    assert plugin._service is latest_service
+    assert plugin._active_config_epoch == 1
+    assert plugin._config_reload_pending is False
+
+
+@pytest.mark.asyncio
+async def test_failed_config_reload_keeps_gate_closed_and_does_not_publish_epoch(
+    plugin_module: Any,
+    tmp_path: Path,
+) -> None:
+    """重建失败不会把新代次绑定到旧策略或已关闭服务，需显式重试。"""
+
+    plugin = _prepare_plugin(plugin_module, tmp_path)
+    old_service = BlockingService(b"RIFF" + b"\x00" * 64)
+    new_service = ReloadService(RuntimeError("prewarm failed"))
+    plugin._service = old_service
+    plugin._load_bundle = lambda: plugin._bundle
+    plugin._build_policy = lambda bundle: plugin._policy
+    plugin._build_turn_correlator = lambda: plugin._turn_correlator
+    plugin._build_service = lambda bundle: new_service
+
+    await plugin.on_config_update("self", {}, "1.1.0")
+    reload_tasks = list(plugin._background_tasks)
+    await asyncio.gather(*reload_tasks)
+
+    assert old_service.closed is True
+    assert new_service.closed is True
+    assert plugin._service is None
+    assert plugin._config_reload_pending is True
+    assert plugin._active_config_epoch == 0
+    assert "prewarm failed" in plugin._last_error
+    assert plugin._enqueue_job(plugin_module.VoiceJob("stream-1", "旧任务", "old", "replyer")) is False
+
+
+@pytest.mark.asyncio
+async def test_config_epoch_prevents_stale_llm_decision_cache_collision(
+    plugin_module: Any,
+    tmp_path: Path,
+) -> None:
+    """配置在 LLM 等待期间更新时，旧 turn_id 的结果不能污染新关联器同名回合。"""
+
+    plugin = _prepare_plugin(plugin_module, tmp_path)
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def delayed_generate(**kwargs: Any) -> Dict[str, Any]:
+        del kwargs
+        started.set()
+        await release.wait()
+        return {
+            "success": True,
+            "response": (
+                '{"speak":true,"voice_confidence":0.9,"profile":"neutral","emotion_confidence":0.9,'
+                '"scene":"speech","scene_confidence":0.9,"reason":"适合"}'
+            ),
+        }
+
+    plugin._policy.llm_generate = delayed_generate
+    job = plugin_module.VoiceJob(
+        "stream-1",
+        "回复",
+        "message-1",
+        "replyer",
+        turn_id="stream-1:1",
+        user_text="你好",
+    )
+    decision_task = asyncio.create_task(plugin._decision_for_job(job))
+    await started.wait()
+
+    plugin._config_epoch += 1
+    plugin._config_reload_pending = True
+    release.set()
+    decision = await decision_task
+
+    assert decision.speak is True
+    assert plugin._turn_decisions == {}
