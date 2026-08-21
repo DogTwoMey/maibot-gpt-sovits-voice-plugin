@@ -13,7 +13,7 @@ class PluginSectionConfig(PluginConfigBase):
     __ui_order__ = 0
 
     enabled: bool = Field(default=True, description="是否启用 GPT-SoVITS QQ 语音插件")
-    config_version: str = Field(default="1.1.0", description="配置版本")
+    config_version: str = Field(default="1.2.0", description="配置版本")
 
 
 class ProviderConfig(PluginConfigBase):
@@ -284,7 +284,40 @@ class DeliveryConfig(PluginConfigBase):
         default=180.0,
         ge=10.0,
         le=3600.0,
-        description="voiceurl 临时 WAV 的延迟清理秒数",
+        description="voiceurl 发送返回后仍为 NapCat 保留 WAV 的最短保护秒数",
+    )
+
+
+class ArtifactConfig(PluginConfigBase):
+    """短期可追踪语音产物与事件日志配置。"""
+
+    __ui_label__ = "产物追踪"
+    __ui_icon__ = "archive"
+    __ui_order__ = 9
+
+    retention_seconds: float = Field(
+        default=900.0,
+        ge=10.0,
+        le=86400.0,
+        description="最终 WAV 与元数据自创建起的保留秒数；投递进行中不会清理",
+    )
+    max_artifacts: int = Field(
+        default=100,
+        ge=1,
+        le=10000,
+        description="暂存目录最多保留的语音产物数；超限时优先清理最旧的已完成产物",
+    )
+    max_total_bytes: int = Field(
+        default=536870912,
+        ge=1048576,
+        le=10737418240,
+        description="暂存 WAV 与元数据的总字节上限；超限时优先清理最旧的已完成产物",
+    )
+    event_log_max_bytes: int = Field(
+        default=2097152,
+        ge=65536,
+        le=104857600,
+        description="产物 JSONL 事件日志单文件的最大字节数；达到上限后轮转",
     )
 
 
@@ -300,3 +333,4 @@ class GPTSoVITSVoicePluginConfig(PluginConfigBase):
     inference: InferenceConfig = Field(default_factory=InferenceConfig)
     postprocess: PostprocessConfig = Field(default_factory=PostprocessConfig)
     delivery: DeliveryConfig = Field(default_factory=DeliveryConfig)
+    artifacts: ArtifactConfig = Field(default_factory=ArtifactConfig)

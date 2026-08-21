@@ -1,6 +1,6 @@
 {
   "manifest_version": 2,
-  "version": "1.1.0",
+  "version": "1.2.0",
   "name": "GPT-SoVITS QQ 语音",
   "description": "按聊天情景、用户请求或可调频率，将 Replyer 最终文本交给本地 GPT-SoVITS，可选情绪场景与 SoX 母带，并通过 NapCat 自然补发 QQ 语音。",
   "author": {

@@ -3,8 +3,7 @@
 from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
-from time import time
-from typing import Any, Dict, Optional, Set, Tuple
+from typing import Any, Callable, Dict, Optional, Set, Tuple
 from uuid import uuid4
 
 import asyncio
@@ -14,6 +13,7 @@ from maibot_sdk import Command, HookHandler, MaiBotPlugin
 from maibot_sdk.types import ErrorPolicy, HookMode, HookOrder
 
 from .config_models import GPTSoVITSVoicePluginConfig
+from .voice_artifacts import ArtifactTrace, VoiceArtifact, VoiceArtifactStore
 from .voice_bundle import VoiceBundle, load_voice_bundle
 from .voice_policy import TurnCorrelator, VoiceContext, VoiceDecision, VoicePolicy
 from .voice_scenes import SCENE_CATALOG_ID
@@ -55,6 +55,8 @@ class GPTSoVITSVoicePlugin(MaiBotPlugin):
         self._bundle: Optional[VoiceBundle] = None
         self._policy: Optional[VoicePolicy] = None
         self._turn_correlator: Optional[TurnCorrelator] = None
+        self._artifact_store: Optional[VoiceArtifactStore] = None
+        self._artifact_config_guard = asyncio.Lock()
         self._background_tasks: Set[asyncio.Task[Any]] = set()
         self._prewarm_task: Optional[asyncio.Task[None]] = None
         self._config_reload_task: Optional[asyncio.Task[None]] = None
@@ -62,6 +64,7 @@ class GPTSoVITSVoicePlugin(MaiBotPlugin):
         self._turn_decisions: OrderedDict[Tuple[int, str], VoiceDecision] = OrderedDict()
         self._config_epoch = 0
         self._active_config_epoch = 0
+        self._artifact_applied_epoch = 0
         self._config_reload_pending = False
         self._closing = False
         self._last_error = ""
@@ -74,6 +77,12 @@ class GPTSoVITSVoicePlugin(MaiBotPlugin):
         self._config_reload_pending = False
         self._queue = asyncio.Queue()
         self._service_guard = asyncio.Lock()
+        self._artifact_store = self._build_artifact_store()
+        await self._run_artifact_io(
+            self._artifact_store.maintain,
+            task_name="gpt-sovits-voice-artifact-initial-maintenance",
+        )
+        self._artifact_applied_epoch = self._config_epoch
         if self.config.plugin.enabled:
             self._bundle = self._load_bundle()
             self._warn_legacy_bundle(self._bundle)
@@ -85,17 +94,20 @@ class GPTSoVITSVoicePlugin(MaiBotPlugin):
             self._policy = None
             self._turn_correlator = None
             self._service = None
-        self._schedule_existing_audio_cleanup()
+        self._schedule_artifact_maintenance()
         self._worker_task = asyncio.create_task(self._voice_worker(), name="gpt-sovits-voice-worker")
         if self.config.plugin.enabled and self.config.provider.prewarm_on_load:
             self._schedule_initial_prewarm()
         self.ctx.logger.info(
-            "GPT-SoVITS QQ 语音插件已加载: transport=%s queue_capacity=%s policy=%s scene=%s sox=%s",
+            "GPT-SoVITS QQ 语音插件已加载: transport=%s queue_capacity=%s policy=%s scene=%s sox=%s "
+            "artifact_dir=%s retention_seconds=%s",
             self.config.delivery.transport,
             self.config.delivery.queue_capacity,
             self.config.policy.mode,
             self.config.scene.mode,
             self.config.postprocess.sox.enabled,
+            self._artifact_store.root_dir,
+            self.config.artifacts.retention_seconds,
         )
 
     async def on_unload(self) -> None:
@@ -128,6 +140,7 @@ class GPTSoVITSVoicePlugin(MaiBotPlugin):
         self._bundle = None
         self._policy = None
         self._turn_correlator = None
+        self._artifact_store = None
         self._turn_decisions.clear()
         self.ctx.logger.info("GPT-SoVITS QQ 语音插件已卸载")
 
@@ -140,9 +153,11 @@ class GPTSoVITSVoicePlugin(MaiBotPlugin):
         self._config_epoch += 1
         target_epoch = self._config_epoch
         self._config_reload_pending = True
+        artifact_settings = self._artifact_settings()
         discarded_jobs = self._discard_queued_jobs()
         if discarded_jobs:
             self.ctx.logger.info("配置更新已丢弃 %s 条旧代次 TTS 任务", discarded_jobs)
+        await self._reconfigure_artifact_store(target_epoch, artifact_settings)
         await self._cancel_initial_prewarm()
         if self._closing or target_epoch != self._config_epoch:
             return
@@ -337,6 +352,13 @@ class GPTSoVITSVoicePlugin(MaiBotPlugin):
         service = self._service
         api_ready = await service.probe_ready() if service is not None else False
         queue_size = self._queue.qsize() if self._queue is not None else 0
+        artifact_snapshot = None
+        artifact_store = self._artifact_store
+        if artifact_store is not None:
+            try:
+                artifact_snapshot = await asyncio.to_thread(artifact_store.snapshot)
+            except Exception as exc:
+                self._record_error("读取语音产物状态失败", exc)
         bundle = self._bundle
         model_name = bundle.model.sovits_path.name if bundle is not None else "未加载"
         lines = [
@@ -371,6 +393,27 @@ class GPTSoVITSVoicePlugin(MaiBotPlugin):
             f"- 传输：{self.config.delivery.transport}",
             f"- 队列：{queue_size}/{self.config.delivery.queue_capacity}",
         ]
+        if artifact_snapshot is not None:
+            lines.extend(
+                [
+                    (
+                        f"- 产物暂存：{artifact_snapshot.count}/{artifact_snapshot.max_artifacts} 个，"
+                        f"{artifact_snapshot.total_bytes / 1048576:.2f}/"
+                        f"{artifact_snapshot.max_total_bytes / 1048576:.0f} MiB，"
+                        f"保护中 {artifact_snapshot.protected_count}，"
+                        f"保留 {artifact_snapshot.retention_seconds:.0f} 秒"
+                    ),
+                    f"- 产物目录：{artifact_snapshot.root_dir}",
+                ]
+            )
+            if artifact_snapshot.artifacts:
+                latest_artifact = max(
+                    artifact_snapshot.artifacts,
+                    key=lambda artifact: (artifact.created_at, artifact.id),
+                )
+                lines.append(f"- 最近产物：{latest_artifact.id} / {latest_artifact.outcome} / {latest_artifact.path}")
+            else:
+                lines.append("- 最近产物：暂无")
         if self._last_error:
             lines.append(f"- 最近错误：{self._last_error[:300]}")
         sent = await self._send_control_text("\n".join(lines), stream_id)
@@ -490,6 +533,102 @@ class GPTSoVITSVoicePlugin(MaiBotPlugin):
             data_dir=self.ctx.paths.data_dir,
             logger=self.ctx.logger,
         )
+
+    def _build_artifact_store(self) -> VoiceArtifactStore:
+        """构造独立于模型热更新生命周期的短期语音产物仓。"""
+
+        artifact_settings = self._artifact_settings()
+        return VoiceArtifactStore(
+            root_dir=self.ctx.paths.runtime_dir.resolve() / "voice_artifacts",
+            **artifact_settings,
+            logger=self.ctx.logger,
+        )
+
+    def _artifact_settings(self) -> Dict[str, Any]:
+        """冻结当前配置中的产物参数，避免异步等待期间读取到混合代次。"""
+
+        artifact_config = self.config.artifacts
+        return {
+            "retention_seconds": artifact_config.retention_seconds,
+            "max_artifacts": artifact_config.max_artifacts,
+            "max_total_bytes": artifact_config.max_total_bytes,
+            "event_log_max_bytes": artifact_config.event_log_max_bytes,
+            "napcat_protection_seconds": self.config.delivery.file_cleanup_delay_seconds,
+        }
+
+    async def _reconfigure_artifact_store(
+        self,
+        target_epoch: int,
+        artifact_settings: Dict[str, Any],
+    ) -> None:
+        """按配置代次串行发布产物策略；过时更新在开始文件操作前退出。"""
+
+        async with self._artifact_config_guard:
+            if self._closing or target_epoch != self._config_epoch:
+                return
+            store = self._artifact_store
+            if store is None:
+                return
+            await self._run_artifact_io(
+                store.reconfigure,
+                task_name=f"gpt-sovits-voice-artifact-reconfigure-{target_epoch}",
+                **artifact_settings,
+            )
+            if not self._closing and target_epoch == self._config_epoch:
+                self._artifact_applied_epoch = target_epoch
+
+    async def _run_artifact_io(
+        self,
+        operation: Callable[..., Any],
+        *args: Any,
+        task_name: str,
+        **kwargs: Any,
+    ) -> Any:
+        """取消时等待文件线程真正结束，避免快速重载的跨 Store 写入竞态。"""
+
+        operation_task = asyncio.create_task(
+            asyncio.to_thread(operation, *args, **kwargs),
+            name=task_name,
+        )
+        try:
+            return await asyncio.shield(operation_task)
+        except asyncio.CancelledError:
+            try:
+                await operation_task
+            except Exception as exc:
+                self.ctx.logger.error("取消期间等待语音产物文件操作失败: task=%s error=%s", task_name, exc)
+            raise
+
+    def _schedule_artifact_maintenance(self) -> None:
+        """启动唯一的周期维护任务，避免为每条 WAV 创建延迟任务。"""
+
+        task = asyncio.create_task(self._artifact_maintenance_loop(), name="gpt-sovits-voice-artifact-maintenance")
+        self._track_background_task(task)
+
+    async def _artifact_maintenance_loop(self) -> None:
+        """按当前保留时长推导维护间隔；单次失败留待下一轮重试。"""
+
+        while True:
+            interval_seconds = max(10.0, min(60.0, self.config.artifacts.retention_seconds / 10.0))
+            await asyncio.sleep(interval_seconds)
+            try:
+                await self._maintain_artifacts_once()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                self._record_error("语音产物周期维护失败", exc)
+
+    async def _maintain_artifacts_once(self) -> None:
+        """只用已应用到 Store 的最新代次维护；模型重建失败不暂停清理。"""
+
+        async with self._artifact_config_guard:
+            if self._artifact_applied_epoch != self._config_epoch:
+                return
+            store = self._require_artifact_store()
+            await self._run_artifact_io(
+                store.maintain,
+                task_name="gpt-sovits-voice-artifact-periodic-maintenance",
+            )
 
     async def _prewarm_service(self) -> None:
         """在后台验证模型并等待 API 就绪。"""
@@ -765,10 +904,12 @@ class GPTSoVITSVoicePlugin(MaiBotPlugin):
         return decision
 
     async def _synthesize_and_send(self, job: VoiceJob, decision: VoiceDecision) -> None:
-        """完成一次推理，并按配置通过本地文件或 Base64 投递。"""
+        """完成一次推理，先暂存最终 WAV，再按配置投递并记录结果。"""
 
         if not self._job_is_current(job):
             return
+        transport = self.config.delivery.transport
+        sox_enabled = self.config.postprocess.sox.enabled
         guard = self._require_service_guard()
         async with guard:
             if not self._job_is_current(job):
@@ -795,84 +936,172 @@ class GPTSoVITSVoicePlugin(MaiBotPlugin):
                 decision.scene,
             )
 
+        artifact = await self._stage_voice_artifact(
+            audio_bytes=audio_bytes,
+            job=job,
+            decision=decision,
+            resolved_profile=profile_name,
+            transport=transport,
+            sox_enabled=sox_enabled,
+        )
         if not self._job_is_current(job):
+            await self._record_artifact_outcome_reliably(artifact, "skipped_stale")
             self.ctx.logger.info(
-                "TTS 推理完成后配置已变化，跳过旧代次语音投递: stream=%s message_id=%s",
+                "TTS 推理完成后配置已变化，保留产物并跳过旧代次语音投递: artifact_id=%s stream=%s message_id=%s",
+                artifact.id,
                 job.stream_id,
                 job.message_id,
             )
             return
-        if self.config.delivery.transport == "voiceurl":
-            sent = await self._send_voiceurl(audio_bytes, job)
-        else:
-            sent = await self.ctx.call_capability(
-                "send.custom",
-                message_type="voice",
-                content=base64.b64encode(audio_bytes).decode("ascii"),
-                stream_id=job.stream_id,
-                processed_plain_text="[语音]",
-                storage_message=False,
-            )
-        if not sent and self._job_is_current(job):
-            raise GPTSoVITSError(f"QQ 语音发送失败: stream={job.stream_id} source={job.source}")
-
-    async def _send_voiceurl(self, audio_bytes: bytes, job: VoiceJob) -> bool:
-        """把 WAV 放入共享运行时目录，以 file URI 交给本机 NapCat。"""
-
-        audio_dir = self.ctx.paths.runtime_dir.resolve() / "audio"
-        await asyncio.to_thread(audio_dir.mkdir, parents=True, exist_ok=True)
-        audio_path = audio_dir / f"tts-{uuid4().hex}.wav"
-        await asyncio.to_thread(audio_path.write_bytes, audio_bytes)
-        if not self._job_is_current(job):
-            await asyncio.to_thread(audio_path.unlink, missing_ok=True)
-            return False
         try:
-            sent = await self.ctx.send.custom(
+            if transport == "voiceurl":
+                sent = await self._send_voiceurl(artifact, job)
+            else:
+                sent = await self.ctx.call_capability(
+                    "send.custom",
+                    message_type="voice",
+                    content=base64.b64encode(audio_bytes).decode("ascii"),
+                    stream_id=job.stream_id,
+                    processed_plain_text="[语音]",
+                    storage_message=False,
+                )
+        except asyncio.CancelledError:
+            await self._record_artifact_outcome_after_cancellation(artifact)
+            raise
+        except Exception as exc:
+            await self._record_artifact_failure_without_masking(artifact, exc)
+            raise
+        if not sent:
+            failure = GPTSoVITSError(f"QQ 语音发送失败: stream={job.stream_id} source={job.source}")
+            await self._record_artifact_outcome_reliably(artifact, "failed", str(failure))
+            if self._job_is_current(job):
+                raise failure
+            return
+        await self._record_artifact_outcome_reliably(artifact, "sent")
+
+    async def _stage_voice_artifact(
+        self,
+        audio_bytes: bytes,
+        job: VoiceJob,
+        decision: VoiceDecision,
+        resolved_profile: str,
+        transport: str,
+        sox_enabled: bool,
+    ) -> VoiceArtifact:
+        """在线程中提交最终 WAV；取消竞态下仍尽力留下可审计状态。"""
+
+        store = self._require_artifact_store()
+        trace = ArtifactTrace(
+            stream_id=job.stream_id,
+            message_id=job.message_id,
+            turn_id=job.turn_id or job.message_id,
+            source=job.source,
+            config_epoch=job.config_epoch,
+            text_chars=len(job.text),
+            selected_profile=decision.profile,
+            resolved_profile=resolved_profile,
+            scene=decision.scene,
+            transport=transport,
+            sox_enabled=sox_enabled,
+        )
+        stage_task = asyncio.create_task(
+            asyncio.to_thread(store.stage, audio_bytes, trace),
+            name=f"gpt-sovits-voice-artifact-stage-{job.message_id}",
+        )
+        try:
+            return await asyncio.shield(stage_task)
+        except asyncio.CancelledError:
+            try:
+                artifact = await stage_task
+                await self._record_artifact_outcome_reliably(artifact, "cancelled")
+            except Exception as exc:
+                self.ctx.logger.error("取消期间提交语音产物失败: message_id=%s error=%s", job.message_id, exc)
+            raise
+
+    async def _record_artifact_outcome(
+        self,
+        artifact: VoiceArtifact,
+        status: str,
+        error: str = "",
+    ) -> None:
+        """原子更新 sidecar 和事件日志，不改变 WAV 身份与摘要。"""
+
+        store = self._require_artifact_store()
+        await self._run_artifact_io(
+            store.record_outcome,
+            artifact,
+            status,
+            error,
+            task_name=f"gpt-sovits-voice-artifact-record-{artifact.id}",
+        )
+
+    async def _record_artifact_outcome_reliably(
+        self,
+        artifact: VoiceArtifact,
+        status: str,
+        error: str = "",
+    ) -> None:
+        """终态提交遭遇外层取消时等待原子写结束，避免把已发送语音留为 staged。"""
+
+        outcome_task = asyncio.create_task(
+            self._record_artifact_outcome(artifact, status, error),
+            name=f"gpt-sovits-voice-artifact-outcome-{artifact.id}",
+        )
+        try:
+            await asyncio.shield(outcome_task)
+        except asyncio.CancelledError:
+            try:
+                await outcome_task
+            except Exception as exc:
+                self.ctx.logger.error(
+                    "取消期间等待语音产物终态失败: artifact_id=%s status=%s error=%s",
+                    artifact.id,
+                    status,
+                    exc,
+                )
+            raise
+
+    async def _record_artifact_outcome_after_cancellation(self, artifact: VoiceArtifact) -> None:
+        """任务取消时尽力刷入 cancelled，同时不吞掉原始 CancelledError。"""
+
+        try:
+            await self._record_artifact_outcome_reliably(artifact, "cancelled")
+        except Exception as exc:
+            self.ctx.logger.error(
+                "取消期间更新语音产物状态失败: artifact_id=%s error=%s",
+                artifact.id,
+                exc,
+            )
+
+    async def _record_artifact_failure_without_masking(
+        self,
+        artifact: VoiceArtifact,
+        delivery_error: Exception,
+    ) -> None:
+        """投递异常时保留原异常，sidecar 更新失败只作为观测错误。"""
+
+        error_summary = f"{type(delivery_error).__name__}: {delivery_error}"[:300]
+        try:
+            await self._record_artifact_outcome_reliably(artifact, "failed", error_summary)
+        except Exception as exc:
+            self._record_error(
+                f"语音投递失败后更新产物状态失败 artifact_id={artifact.id}",
+                exc,
+            )
+
+    async def _send_voiceurl(self, artifact: VoiceArtifact, job: VoiceJob) -> bool:
+        """把同一份已提交 WAV 的 file URI 交给本机 NapCat。"""
+
+        return bool(
+            await self.ctx.send.custom(
                 "voiceurl",
-                audio_path.resolve().as_uri(),
+                artifact.file_uri,
                 job.stream_id,
                 processed_plain_text="[语音]",
                 set_reply=False,
                 storage_message=False,
             )
-        except Exception:
-            await asyncio.to_thread(audio_path.unlink, missing_ok=True)
-            raise
-        self._track_background_task(
-            asyncio.create_task(
-                self._delete_audio_later(audio_path),
-                name=f"gpt-sovits-voice-cleanup-{audio_path.stem}",
-            )
         )
-        return bool(sent)
-
-    async def _delete_audio_later(self, audio_path: Path, delay_seconds: Optional[float] = None) -> None:
-        """给 NapCat 留出读取/转码窗口后删除临时 WAV。"""
-
-        cleanup_delay = self.config.delivery.file_cleanup_delay_seconds if delay_seconds is None else delay_seconds
-        await asyncio.sleep(max(0.0, cleanup_delay))
-        await asyncio.to_thread(audio_path.unlink, missing_ok=True)
-
-    def _schedule_existing_audio_cleanup(self) -> None:
-        """重启后续接管遗留 WAV，并按原创建时间补足延迟清理窗口。"""
-
-        audio_dir = self.ctx.paths.runtime_dir.resolve() / "audio"
-        if not audio_dir.is_dir():
-            return
-        current_time = time()
-        for audio_path in audio_dir.glob("tts-*.wav"):
-            try:
-                age_seconds = max(0.0, current_time - audio_path.stat().st_mtime)
-            except OSError as exc:
-                self.ctx.logger.warning("读取临时语音状态失败: path=%s error=%s", audio_path, exc)
-                continue
-            remaining_delay = max(0.0, self.config.delivery.file_cleanup_delay_seconds - age_seconds)
-            self._track_background_task(
-                asyncio.create_task(
-                    self._delete_audio_later(audio_path, remaining_delay),
-                    name=f"gpt-sovits-voice-cleanup-existing-{audio_path.stem}",
-                )
-            )
 
     async def _send_control_text(self, text: str, stream_id: str) -> bool:
         """发送带稳定内部标记的命令回执，供延迟到达的 Hook 过滤。"""
@@ -912,6 +1141,13 @@ class GPTSoVITSVoicePlugin(MaiBotPlugin):
         if self._service_guard is None:
             raise RuntimeError("GPT-SoVITS 服务锁尚未初始化")
         return self._service_guard
+
+    def _require_artifact_store(self) -> VoiceArtifactStore:
+        """返回已初始化的短期语音产物仓。"""
+
+        if self._artifact_store is None:
+            raise RuntimeError("语音产物仓尚未初始化")
+        return self._artifact_store
 
     def _track_background_task(self, task: asyncio.Task[Any]) -> None:
         """持有后台 Task 强引用并消费未处理异常。"""

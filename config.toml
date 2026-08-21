@@ -1,6 +1,6 @@
 [plugin]
 enabled = true
-config_version = "1.1.0"
+config_version = "1.2.0"
 
 [provider]
 manage_process = true
@@ -102,3 +102,9 @@ queue_capacity = 8
 dedupe_capacity = 512
 max_audio_bytes = 10000000
 file_cleanup_delay_seconds = 180.0
+
+[artifacts]
+retention_seconds = 900.0
+max_artifacts = 100
+max_total_bytes = 536870912
+event_log_max_bytes = 2097152

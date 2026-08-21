@@ -15,6 +15,7 @@
   -> 五档频率策略 + 情绪 profile + 表达 scene（一次分类）
   -> 独占 GPT-SoVITS api_v2.py POST /tts
   -> 可选固定 allowlist SoX 场景母带
+  -> 原子暂存最终 WAV + JSON sidecar + 有界 JSONL 生命周期日志
   -> NapCat Adapter -> OneBot record -> QQ 语音
 ```
 
@@ -83,6 +84,32 @@ profile_override = "auto"
 ```
 
 `profile_override="auto"` 跟随模型选择的 scene；其他值只建议用于诊断。SoX 使用无 shell 子进程，输出会再次校验 WAV 结构、体积、位深、采样率、声道、时长和削波。启用后找不到二进制、出现非零退出或复验失败时，本条语音不会发送，已经发出的文字仍保留，错误会出现在日志和 `/voice_status`。本机没有把 SoX 加入 `PATH`，但已验证上述 `sox_ng.exe` 绝对路径可用。
+
+## 短期产物追踪
+
+每次 GPT-SoVITS（含可选 SoX）得到最终 WAV 后，插件都会先原子提交一组同名产物，再尝试 QQ 投递。`voiceurl` 与 Base64 共用这条路径；投递失败、任务取消或配置代次已经变化时，WAV 仍保留并在 sidecar 中标记 `failed / cancelled / skipped_stale`。
+
+默认目录为 MaiBot 运行目录下的 `voice_artifacts`：
+
+```text
+voice_artifacts/
+  <artifact_id>.wav       # 实际交给 NapCat 或编码为 Base64 的最终音频
+  <artifact_id>.json      # SHA-256、字节数、profile、scene、消息关联与发送结果
+  events.jsonl            # 结构化生命周期事件
+  events.jsonl.1          # 达到上限后的上一轮日志
+```
+
+JSON 和日志只保存 `stream_id / message_id / turn_id`、字符数、配置代次、profile、scene、SoX、transport、SHA-256 和结果，不保存用户输入、回复正文或决策理由。默认保留 900 秒，最多 100 个产物、WAV 与 sidecar 合计 512 MiB；可调整：
+
+```toml
+[artifacts]
+retention_seconds = 900.0
+max_artifacts = 100
+max_total_bytes = 536870912
+event_log_max_bytes = 2097152
+```
+
+`delivery.file_cleanup_delay_seconds` 是 NapCat 读取 `voiceurl` 文件的最短保护窗口。清理器不会在发送中或保护期内提前删除文件；若保护中的产物暂时超过配额，会在窗口结束后按创建时间淘汰最旧产物。暂存失败会阻止该条语音发送，避免出现无法追踪的投递。
 
 ## 语音包边界
 
@@ -170,7 +197,7 @@ $python = Join-Path $pipeline '.venv\Scripts\python.exe'
 
 ## QQ 管理员命令
 
-- `/voice_status`：查看 API、语音包、频率/情绪/scene、SoX、队列和最近错误；
+- `/voice_status`：查看 API、语音包、频率/情绪/scene、SoX、队列、暂存用量、最近产物和最近错误；
 - `/voice_test <文本>`：强制测试默认 profile，不改变自然语音策略；
 - `/voice_reload`：重启独占 API，或重新固定共享服务权重。
 
@@ -178,7 +205,7 @@ $python = Join-Path $pipeline '.venv\Scripts\python.exe'
 
 ## QQ 传输与失败语义
 
-同机 NapCat 默认使用 `voiceurl`：WAV 暂存在插件运行目录，Adapter 收到 `file:///D:/...` 后交给 NapCat 转为 QQ Silk，默认 180 秒后清理。Docker、远程 NapCat 或文件 ACL 不共享时改用 `delivery.transport="base64"`。
+同机 NapCat 默认使用 `voiceurl`：Adapter 收到 `file:///D:/.../voice_artifacts/<artifact_id>.wav` 后交给 NapCat 转为 QQ Silk；文件默认可追踪 900 秒，且发送返回后至少保留 180 秒。Docker、远程 NapCat 或文件 ACL 不共享时改用 `delivery.transport="base64"`，但最终 WAV 与发送结果仍会在插件侧短期暂存。
 
 单 worker 将 GPU 推理和 SoX 并发限制为 1 并保持队列顺序。配置更新时会先关闭新任务入口、清空旧队列并在后台构建新运行时；只有新模型、scene/rendering 与可选 SoX 验证成功才原子发布新的活动代次，失败则保持关闭并在 `/voice_status` 暴露错误。切换为 `never` 或禁用后，即使旧任务正在推理，完成后也不会继续投递 QQ 语音。队列满、决策超时、模型启动失败、HTTP 非音频响应、截断 WAV、SoX 失败、体积超限或 QQ 投递失败都会记录明确错误；已经成功发送的原文字不会丢失。插件卸载时只关闭自己启动的 API，不关闭显式复用的共享服务；即使卸载任务被取消，也会等待专用进程完成 terminate/kill 回收后再退出。
 

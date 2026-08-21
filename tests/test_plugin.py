@@ -6,7 +6,9 @@ from typing import Any, Dict, List, Optional
 
 import asyncio
 import base64
+import json
 import logging
+import threading
 
 import pytest
 
@@ -135,6 +137,7 @@ def _prepare_plugin(plugin_module: Any, tmp_path: Path) -> Any:
     plugin._set_context(_make_context(tmp_path))
     plugin._queue = asyncio.Queue()
     plugin._service_guard = asyncio.Lock()
+    plugin._artifact_store = plugin._build_artifact_store()
     bundle_module = __import__(f"{plugin_module.__name__}.voice_bundle", fromlist=["voice_bundle"])
     policy_module = __import__(f"{plugin_module.__name__}.voice_policy", fromlist=["voice_policy"])
     profiles = {
@@ -175,6 +178,14 @@ def _prepare_plugin(plugin_module: Any, tmp_path: Path) -> Any:
     )
     plugin._turn_correlator = policy_module.TurnCorrelator(300.0, 60.0, 512)
     return plugin
+
+
+def _only_artifact_metadata(tmp_path: Path) -> Dict[str, Any]:
+    """读取测试运行时唯一一个已提交语音产物的 sidecar。"""
+
+    metadata_paths = list((tmp_path / "runtime" / "voice_artifacts").glob("*.json"))
+    assert len(metadata_paths) == 1
+    return json.loads(metadata_paths[0].read_text(encoding="utf-8"))
 
 
 async def _mark_replyer_turn(plugin: Any, user_text: str = "你好") -> None:
@@ -285,8 +296,11 @@ def test_queue_capacity_updates_without_reloading_worker(plugin_module: Any, tmp
 
 
 @pytest.mark.asyncio
-async def test_voiceurl_delivery_uses_absolute_file_uri(plugin_module: Any, tmp_path: Path) -> None:
-    """本机默认模式只通过 RPC 传递小型 file URI。"""
+async def test_voiceurl_delivery_uses_persisted_artifact_and_marks_sent(
+    plugin_module: Any,
+    tmp_path: Path,
+) -> None:
+    """本机模式通过同一份可追踪 WAV 投递，并把 sidecar 标为成功。"""
 
     plugin = _prepare_plugin(plugin_module, tmp_path)
     fake_audio = b"RIFF" + b"\x00" * 64
@@ -305,17 +319,22 @@ async def test_voiceurl_delivery_uses_absolute_file_uri(plugin_module: Any, tmp_
     generated_path = Path(call["data"].removeprefix("file:///").replace("/", "\\"))
     assert generated_path.is_file()
     assert generated_path.read_bytes() == fake_audio
+    assert generated_path.parent == (tmp_path / "runtime" / "voice_artifacts").resolve()
+    metadata_path = generated_path.with_suffix(".json")
+    metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+    assert metadata["send_outcome"] == "sent"
+    assert metadata["trace"]["transport"] == "voiceurl"
+    assert metadata["trace"]["message_id"] == "message-1"
+    assert metadata["trace"]["text_chars"] == 2
     assert call["kwargs"]["storage_message"] is False
-
-    for task in list(plugin._background_tasks):
-        task.cancel()
-    await asyncio.gather(*plugin._background_tasks, return_exceptions=True)
-    generated_path.unlink(missing_ok=True)
 
 
 @pytest.mark.asyncio
-async def test_base64_delivery_uses_voice_component(plugin_module: Any, tmp_path: Path) -> None:
-    """跨主机模式发送 VoiceComponent 可识别的 Base64。"""
+async def test_base64_delivery_reuses_persisted_wav_and_marks_sent(
+    plugin_module: Any,
+    tmp_path: Path,
+) -> None:
+    """跨主机模式仍先暂存同一份 WAV，再发送可识别的 Base64。"""
 
     plugin = _prepare_plugin(plugin_module, tmp_path)
     plugin.config.delivery.transport = "base64"
@@ -336,6 +355,233 @@ async def test_base64_delivery_uses_voice_component(plugin_module: Any, tmp_path
     assert "data" not in call["kwargs"]
     assert "custom_type" not in call["kwargs"]
     assert call["kwargs"]["storage_message"] is False
+    artifact_dir = tmp_path / "runtime" / "voice_artifacts"
+    generated_paths = list(artifact_dir.glob("*.wav"))
+    assert len(generated_paths) == 1
+    assert generated_paths[0].read_bytes() == fake_audio
+    metadata = json.loads(generated_paths[0].with_suffix(".json").read_text(encoding="utf-8"))
+    assert metadata["send_outcome"] == "sent"
+    assert metadata["trace"]["transport"] == "base64"
+
+
+@pytest.mark.asyncio
+async def test_voiceurl_delivery_false_marks_artifact_failed_and_retains_wav(
+    plugin_module: Any,
+    tmp_path: Path,
+) -> None:
+    """NapCat 明确拒绝时保留最终 WAV，并记录 failed 而不是立即删除。"""
+
+    plugin = _prepare_plugin(plugin_module, tmp_path)
+    fake_audio = b"RIFF" + b"\x01" * 64
+    plugin._service = FakeService(fake_audio)
+
+    async def reject_voice(*args: Any, **kwargs: Any) -> bool:
+        del args, kwargs
+        return False
+
+    plugin.ctx.send.custom = reject_voice
+    job = plugin_module.VoiceJob("stream-1", "发送失败", "message-1", "test")
+
+    with pytest.raises(plugin_module.GPTSoVITSError, match="QQ 语音发送失败"):
+        await plugin._synthesize_and_send(
+            job,
+            plugin_module.VoiceDecision(True, "neutral", "test", 1.0, 1.0, "speech", 1.0),
+        )
+
+    metadata = _only_artifact_metadata(tmp_path)
+    wav_path = tmp_path / "runtime" / "voice_artifacts" / f"{metadata['artifact_id']}.wav"
+    assert metadata["send_outcome"] == "failed"
+    assert wav_path.read_bytes() == fake_audio
+
+
+@pytest.mark.asyncio
+async def test_voiceurl_delivery_exception_marks_artifact_failed_without_masking_error(
+    plugin_module: Any,
+    tmp_path: Path,
+) -> None:
+    """投递抛错时 sidecar 可追踪，同时调用方仍收到原始异常。"""
+
+    plugin = _prepare_plugin(plugin_module, tmp_path)
+    plugin._service = FakeService(b"RIFF" + b"\x02" * 64)
+
+    async def raise_delivery_error(*args: Any, **kwargs: Any) -> bool:
+        del args, kwargs
+        raise RuntimeError("NapCat transport unavailable")
+
+    plugin.ctx.send.custom = raise_delivery_error
+    job = plugin_module.VoiceJob("stream-1", "发送异常", "message-1", "test")
+
+    with pytest.raises(RuntimeError, match="NapCat transport unavailable"):
+        await plugin._synthesize_and_send(
+            job,
+            plugin_module.VoiceDecision(True, "neutral", "test", 1.0, 1.0, "speech", 1.0),
+        )
+
+    metadata = _only_artifact_metadata(tmp_path)
+    assert metadata["send_outcome"] == "failed"
+    assert "RuntimeError" in metadata["error"]
+
+
+@pytest.mark.asyncio
+async def test_cancel_during_delivery_marks_artifact_cancelled_and_retains_wav(
+    plugin_module: Any,
+    tmp_path: Path,
+) -> None:
+    """发送协程取消时先尽力刷入 cancelled，再原样传播取消。"""
+
+    plugin = _prepare_plugin(plugin_module, tmp_path)
+    plugin._service = FakeService(b"RIFF" + b"\x03" * 64)
+    delivery_started = asyncio.Event()
+
+    async def block_delivery(*args: Any, **kwargs: Any) -> bool:
+        del args, kwargs
+        delivery_started.set()
+        await asyncio.Event().wait()
+        return True
+
+    plugin.ctx.send.custom = block_delivery
+    job = plugin_module.VoiceJob("stream-1", "取消发送", "message-1", "test")
+    task = asyncio.create_task(
+        plugin._synthesize_and_send(
+            job,
+            plugin_module.VoiceDecision(True, "neutral", "test", 1.0, 1.0, "speech", 1.0),
+        )
+    )
+    await delivery_started.wait()
+
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    metadata = _only_artifact_metadata(tmp_path)
+    assert metadata["send_outcome"] == "cancelled"
+    assert (tmp_path / "runtime" / "voice_artifacts" / f"{metadata['artifact_id']}.wav").is_file()
+
+
+@pytest.mark.asyncio
+async def test_cancel_after_delivery_waits_for_sent_outcome_commit(
+    plugin_module: Any,
+    tmp_path: Path,
+) -> None:
+    """QQ 已成功返回后，即使卸载取消 worker，也要完成 sent 的原子提交。"""
+
+    plugin = _prepare_plugin(plugin_module, tmp_path)
+    plugin._service = FakeService(b"RIFF" + b"\x14" * 64)
+    real_record_outcome = plugin._record_artifact_outcome
+    outcome_started = asyncio.Event()
+    release_outcome = asyncio.Event()
+
+    async def block_outcome(*args: Any, **kwargs: Any) -> None:
+        outcome_started.set()
+        await release_outcome.wait()
+        await real_record_outcome(*args, **kwargs)
+
+    plugin._record_artifact_outcome = block_outcome
+    job = plugin_module.VoiceJob("stream-1", "完成后取消", "message-1", "test")
+    task = asyncio.create_task(
+        plugin._synthesize_and_send(
+            job,
+            plugin_module.VoiceDecision(True, "neutral", "test", 1.0, 1.0, "speech", 1.0),
+        )
+    )
+    await outcome_started.wait()
+
+    task.cancel()
+    release_outcome.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert _only_artifact_metadata(tmp_path)["send_outcome"] == "sent"
+
+
+@pytest.mark.asyncio
+async def test_voice_status_exposes_artifact_usage_and_latest_path(
+    plugin_module: Any,
+    tmp_path: Path,
+) -> None:
+    """管理员状态直接给出短期产物目录、用量和最近结果。"""
+
+    plugin = _prepare_plugin(plugin_module, tmp_path)
+    plugin._service = None
+    artifact = plugin._artifact_store.stage(
+        b"RIFF" + b"\x04" * 64,
+        plugin_module.ArtifactTrace(
+            stream_id="stream-1",
+            message_id="message-1",
+            turn_id="turn-1",
+            source="test",
+            config_epoch=0,
+            text_chars=2,
+            selected_profile="neutral",
+            resolved_profile="neutral",
+            scene="speech",
+            transport="base64",
+            sox_enabled=False,
+        ),
+    )
+    plugin._artifact_store.record_outcome(artifact, "sent")
+
+    sent, error, intercepted = await plugin.handle_voice_status(stream_id="stream-1")
+
+    assert sent is True
+    assert error is None
+    assert intercepted is True
+    content = plugin.ctx.capability_calls[0]["kwargs"]["content"]
+    assert "产物暂存：1/100 个" in content
+    assert str((tmp_path / "runtime" / "voice_artifacts").resolve()) in content
+    assert f"最近产物：{artifact.id} / sent / {artifact.path}" in content
+
+
+@pytest.mark.asyncio
+async def test_load_failure_does_not_leave_artifact_maintenance_task(
+    plugin_module: Any,
+    tmp_path: Path,
+) -> None:
+    """语音包初始化失败时，尚未启动的产物维护循环不能逃逸加载生命周期。"""
+
+    plugin = _prepare_plugin(plugin_module, tmp_path)
+
+    def fail_bundle_load() -> Any:
+        raise RuntimeError("bundle initialization failed")
+
+    plugin._load_bundle = fail_bundle_load
+
+    with pytest.raises(RuntimeError, match="bundle initialization failed"):
+        await plugin.on_load()
+
+    assert plugin._background_tasks == set()
+    assert plugin._worker_task is None
+
+
+@pytest.mark.asyncio
+async def test_cancelled_artifact_io_waits_for_file_thread_to_finish(
+    plugin_module: Any,
+    tmp_path: Path,
+) -> None:
+    """卸载取消文件操作时必须等线程退出，防止新旧 Store 争用同名 partial。"""
+
+    plugin = _prepare_plugin(plugin_module, tmp_path)
+    operation_started = threading.Event()
+    release_operation = threading.Event()
+
+    def blocking_file_operation() -> None:
+        operation_started.set()
+        assert release_operation.wait(timeout=2.0)
+
+    task = asyncio.create_task(
+        plugin._run_artifact_io(
+            blocking_file_operation,
+            task_name="test-blocking-artifact-io",
+        )
+    )
+    assert await asyncio.to_thread(operation_started.wait, 2.0)
+
+    task.cancel()
+    await asyncio.sleep(0)
+    assert task.done() is False
+    release_operation.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
 
 
 @pytest.mark.asyncio
@@ -478,6 +724,9 @@ async def test_disabling_plugin_drops_queued_and_inflight_old_epoch_jobs(
     assert service.closed is True
     assert plugin.ctx.send.custom_calls == []
     assert plugin.ctx.capability_calls == []
+    metadata = _only_artifact_metadata(tmp_path)
+    assert metadata["send_outcome"] == "skipped_stale"
+    assert metadata["trace"]["message_id"] == "message-1"
 
     plugin._worker_task.cancel()
     await asyncio.gather(plugin._worker_task, return_exceptions=True)
@@ -557,6 +806,45 @@ async def test_rapid_config_update_cancels_stale_prewarm_before_starting_latest(
 
 
 @pytest.mark.asyncio
+async def test_rapid_artifact_reconfigure_finishes_with_latest_epoch_settings(
+    plugin_module: Any,
+    tmp_path: Path,
+) -> None:
+    """旧产物配置线程被阻塞时，新代次仍必须最后发布，不能被旧参数覆盖。"""
+
+    plugin = _prepare_plugin(plugin_module, tmp_path)
+    plugin._schedule_config_reload = lambda target_epoch, task_name: None
+    store = plugin._artifact_store
+    real_reconfigure = store.reconfigure
+    first_started = threading.Event()
+    release_first = threading.Event()
+
+    def blocking_reconfigure(**kwargs: Any) -> Any:
+        if kwargs["retention_seconds"] == 120.0:
+            first_started.set()
+            assert release_first.wait(timeout=2.0)
+        return real_reconfigure(**kwargs)
+
+    store.reconfigure = blocking_reconfigure
+    plugin.config.artifacts.retention_seconds = 120.0
+    first_update = asyncio.create_task(plugin.on_config_update("self", {}, "1.2.0"))
+    assert await asyncio.to_thread(first_started.wait, 2.0)
+
+    plugin.config.artifacts.retention_seconds = 600.0
+    plugin.config.artifacts.max_artifacts = 77
+    second_update = asyncio.create_task(plugin.on_config_update("self", {}, "1.2.0"))
+    await asyncio.sleep(0)
+    release_first.set()
+    await asyncio.gather(first_update, second_update)
+
+    snapshot = store.snapshot()
+    assert snapshot.retention_seconds == 600.0
+    assert snapshot.max_artifacts == 77
+    assert plugin._config_epoch == 2
+    assert plugin._artifact_applied_epoch == 2
+
+
+@pytest.mark.asyncio
 async def test_config_update_cancels_initial_load_prewarm_before_rebuild(
     plugin_module: Any,
     tmp_path: Path,
@@ -622,6 +910,21 @@ async def test_failed_config_reload_keeps_gate_closed_and_does_not_publish_epoch
     assert plugin._active_config_epoch == 0
     assert "prewarm failed" in plugin._last_error
     assert plugin._enqueue_job(plugin_module.VoiceJob("stream-1", "旧任务", "old", "replyer")) is False
+    maintenance_calls = 0
+    store = plugin._artifact_store
+    real_maintain = store.maintain
+
+    def track_maintenance() -> Any:
+        nonlocal maintenance_calls
+        maintenance_calls += 1
+        return real_maintain()
+
+    store.maintain = track_maintenance
+    await plugin._maintain_artifacts_once()
+
+    assert plugin._config_reload_pending is True
+    assert plugin._artifact_applied_epoch == plugin._config_epoch == 1
+    assert maintenance_calls == 1
 
 
 @pytest.mark.asyncio
