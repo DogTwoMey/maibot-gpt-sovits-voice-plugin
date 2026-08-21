@@ -1,0 +1,51 @@
+{
+  "manifest_version": 2,
+  "version": "1.0.0",
+  "name": "GPT-SoVITS QQ 语音",
+  "description": "将 MaiBot 成功发送到 QQ 的最终文本交给本地 GPT-SoVITS 模型合成，并通过 NapCat 补发 QQ 语音。",
+  "author": {
+    "name": "MeyLin",
+    "url": "https://github.com/DogTwoMey"
+  },
+  "license": "MIT",
+  "urls": {
+    "repository": "https://github.com/DogTwoMey/maibot-gpt-sovits-voice-plugin",
+    "homepage": "https://github.com/DogTwoMey/maibot-gpt-sovits-voice-plugin",
+    "documentation": "https://github.com/DogTwoMey/maibot-gpt-sovits-voice-plugin#readme",
+    "issues": "https://github.com/DogTwoMey/maibot-gpt-sovits-voice-plugin/issues"
+  },
+  "host_application": {
+    "min_version": "1.1.4",
+    "max_version": "1.99.99"
+  },
+  "sdk": {
+    "min_version": "2.7.1",
+    "max_version": "2.99.99"
+  },
+  "dependencies": [
+    {
+      "type": "python_package",
+      "name": "aiohttp",
+      "version_spec": ">=3.12,<4"
+    }
+  ],
+  "capabilities": [
+    "send.custom"
+  ],
+  "i18n": {
+    "default_locale": "zh-CN",
+    "supported_locales": [
+      "zh-CN"
+    ]
+  },
+  "id": "dogtwomey.gpt-sovits-voice-plugin",
+  "plugin_type": "extension",
+  "display": {
+    "icon": {
+      "type": "lucide",
+      "value": "audio-lines",
+      "background": "#7457D5"
+    }
+  },
+  "changelog": "CHANGELOG.md"
+}

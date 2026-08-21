@@ -1,0 +1,9 @@
+__pycache__/
+*.py[cod]
+.venv/
+.code-review-graph/
+.pytest_cache/
+.ruff_cache/
+logs/
+.coverage
+htmlcov/
