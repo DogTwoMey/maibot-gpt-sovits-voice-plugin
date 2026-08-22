@@ -1,5 +1,6 @@
 """MaiBot Hook 队列与 QQ 语音投递测试。"""
 
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Dict, List, Optional
@@ -52,6 +53,20 @@ class FakeService:
             }
         )
         return self.audio
+
+
+class FailingService(FakeService):
+    """模拟整批文本在发送前合成失败。"""
+
+    async def synthesize(
+        self,
+        text: str,
+        max_audio_bytes: int,
+        profile_name: str,
+        scene: str = "speech",
+    ) -> bytes:
+        await super().synthesize(text, max_audio_bytes, profile_name, scene)
+        raise RuntimeError("tts unavailable")
 
 
 class BlockingService(FakeService):
@@ -188,8 +203,56 @@ def _only_artifact_metadata(tmp_path: Path) -> Dict[str, Any]:
     return json.loads(metadata_paths[0].read_text(encoding="utf-8"))
 
 
-async def _mark_replyer_turn(plugin: Any, user_text: str = "你好") -> None:
-    """模拟用户入站以及 Replyer 即将发送最终回复。"""
+def _rebuild_policy(plugin_module: Any, plugin: Any) -> None:
+    """按测试刚修改的配置重建纯策略对象。"""
+
+    plugin._policy = plugin_module.VoicePolicy(
+        plugin.config.policy,
+        plugin.config.emotion,
+        plugin._bundle,
+        plugin.ctx.llm.generate,
+        plugin.config.scene,
+    )
+
+
+def _outbound_text_message(text: str, components: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
+    """构造 after_build_message 收到的最小 SessionMessage 字典。"""
+
+    return {
+        "message_id": "outgoing-1",
+        "timestamp": "0",
+        "platform": "qq",
+        "message_info": {"additional_config": {}},
+        "raw_message": components or [{"type": "text", "data": text}],
+        "reply_to": "incoming-1",
+        "session_id": "stream-1",
+    }
+
+
+def _message_from_hook_result(result: Any, original: Dict[str, Any]) -> Dict[str, Any]:
+    """读取 Hook 改写后的消息；continue 且未改写时返回原消息。"""
+
+    if not isinstance(result, dict):
+        return original
+    modified_kwargs = result.get("modified_kwargs")
+    if not isinstance(modified_kwargs, dict):
+        return original
+    message = modified_kwargs.get("message")
+    return message if isinstance(message, dict) else original
+
+
+def _voice_component_type(component: Dict[str, Any]) -> str:
+    """同时识别直接媒体组件和宿主 DictComponent 形态。"""
+
+    component_type = str(component.get("type") or "")
+    if component_type != "dict":
+        return component_type
+    data = component.get("data")
+    return str(data.get("type") or "") if isinstance(data, dict) else ""
+
+
+async def _prepare_replyer_turn(plugin: Any, user_text: str, reply_text: str) -> Any:
+    """模拟用户入站并让 Replyer 的完整候选进入语音准备阶段。"""
 
     await plugin.handle_inbound_context(
         message={
@@ -199,85 +262,602 @@ async def _mark_replyer_turn(plugin: Any, user_text: str = "你好") -> None:
             "raw_message": [{"type": "text", "data": user_text}],
         }
     )
-    await plugin.handle_before_reply_post_process(
-        response="候选回复",
+    return await plugin.handle_before_reply_post_process(
+        response=reply_text,
         session_id="stream-1",
         reply_message_id="incoming-1",
     )
 
 
 @pytest.mark.asyncio
-async def test_after_send_enqueues_only_successful_qq_text(plugin_module: Any, tmp_path: Path) -> None:
-    """失败发送、非 QQ 和语音消息均不进入 TTS 队列。"""
+@pytest.mark.parametrize("configured_transport", ["voiceurl", "base64"])
+async def test_requested_reply_is_prepared_once_and_atomically_replaced_with_standard_voice(
+    plugin_module: Any,
+    tmp_path: Path,
+    configured_transport: str,
+) -> None:
+    """明确要求语音时，完整 Replyer 批次只合成一次且出站只剩一个语音组件。"""
+
+    plugin = _prepare_plugin(plugin_module, tmp_path)
+    plugin.config.policy.mode = "requested"
+    plugin.config.emotion.mode = "fixed"
+    plugin.config.scene.mode = "fixed"
+    plugin.config.delivery.transport = configured_transport
+    _rebuild_policy(plugin_module, plugin)
+    audio = b"RIFF" + b"\x21" * 64
+    service = FakeService(audio)
+    plugin._service = service
+    reply_text = "第一段。第二段。第三段。"
+    decision_calls = 0
+    real_decide = plugin._policy.decide
+
+    async def count_decisions(context: Any) -> Any:
+        nonlocal decision_calls
+        decision_calls += 1
+        return await real_decide(context)
+
+    plugin._policy.decide = count_decisions
+
+    prepare_result = await _prepare_replyer_turn(plugin, "请用语音回复", reply_text)
+
+    assert prepare_result["action"] == "continue"
+    prepared_kwargs = prepare_result["modified_kwargs"]
+    assert prepared_kwargs["response"] == reply_text
+    assert prepared_kwargs["skip_post_process"] is True
+    assert prepared_kwargs["enable_splitter"] is False
+    assert prepared_kwargs["enable_chinese_typo"] is False
+    outbound = _outbound_text_message(
+        reply_text,
+        [
+            {"type": "text", "data": "第一段。"},
+            {"type": "text", "data": "第二段。第三段。"},
+        ],
+    )
+    build_result = await plugin.handle_after_build_message(
+        message=outbound,
+        stream_id="stream-1",
+        processed_plain_text=reply_text,
+    )
+    replaced = _message_from_hook_result(build_result, outbound)
+
+    assert build_result["action"] == "continue"
+    assert len(replaced["raw_message"]) == 1
+    voice_component = replaced["raw_message"][0]
+    assert voice_component["type"] == "voice"
+    assert voice_component["data"] == reply_text
+    assert base64.b64decode(voice_component["binary_data_base64"]) == b"RIFF" + b"\x21" * 64
+    assert all(component.get("type") != "text" for component in replaced["raw_message"])
+    assert decision_calls == 1
+    assert len(service.calls) == 1
+    assert service.calls[0]["text"] == reply_text
+    assert plugin.ctx.send.custom_calls == []
+    assert plugin.ctx.capability_calls == []
+
+    metadata = _only_artifact_metadata(tmp_path)
+    assert metadata["send_outcome"] == "staged"
+    assert metadata["trace"]["transport"] == "base64"
+    additional_config = replaced["message_info"]["additional_config"]
+    assert metadata["artifact_id"] in json.dumps(additional_config, ensure_ascii=False)
+
+
+@pytest.mark.asyncio
+async def test_voice_replacement_preserves_quote_and_original_history_text(
+    plugin_module: Any,
+    tmp_path: Path,
+) -> None:
+    """引用由插件先写入组件，宿主不再重算 processed_plain_text 而污染回复正文。"""
+
+    plugin = _prepare_plugin(plugin_module, tmp_path)
+    plugin.config.policy.mode = "requested"
+    plugin.config.emotion.mode = "fixed"
+    plugin.config.scene.mode = "fixed"
+    _rebuild_policy(plugin_module, plugin)
+    plugin._service = FakeService(b"RIFF" + b"\x27" * 64)
+    reply_text = "这段完整回复会保留在内部历史。"
+    await _prepare_replyer_turn(plugin, "请用语音回复", reply_text)
+    outbound = _outbound_text_message(reply_text)
+
+    build_result = await plugin.handle_after_build_message(
+        message=outbound,
+        stream_id="stream-1",
+        processed_plain_text=reply_text,
+        set_reply=True,
+        storage_message=True,
+    )
+    modified_kwargs = build_result["modified_kwargs"]
+    replaced = modified_kwargs["message"]
+
+    assert modified_kwargs["set_reply"] is False
+    assert replaced["processed_plain_text"] == reply_text
+    assert replaced["raw_message"][0] == {
+        "type": "reply",
+        "data": {"target_message_id": "incoming-1"},
+    }
+    voice_component = replaced["raw_message"][1]
+    assert voice_component["type"] == "voice"
+    assert voice_component["data"] == reply_text
+    assert base64.b64decode(voice_component["binary_data_base64"]) == b"RIFF" + b"\x27" * 64
+    assert all(component.get("type") != "text" for component in replaced["raw_message"])
+
+
+@pytest.mark.asyncio
+async def test_same_stream_ready_replies_are_claimed_independently_by_target_and_full_text(
+    plugin_module: Any,
+    tmp_path: Path,
+) -> None:
+    """同一聊天流并发准备的完整回复按目标消息与正文各自替换，互不覆盖。"""
+
+    plugin = _prepare_plugin(plugin_module, tmp_path)
+    plugin.config.policy.mode = "requested"
+    plugin.config.emotion.mode = "fixed"
+    plugin.config.scene.mode = "fixed"
+    _rebuild_policy(plugin_module, plugin)
+    audio = b"RIFF" + b"\x2a" * 64
+    plugin._service = FakeService(audio)
+    turns = [
+        ("incoming-a", "请用语音回复第一条", "第一条完整回复。"),
+        ("incoming-b", "第二条也请用语音回复", "第二条完整回复。"),
+    ]
+    for incoming_id, user_text, _reply_text in turns:
+        await plugin.handle_inbound_context(
+            message={
+                "platform": "qq",
+                "session_id": "stream-1",
+                "message_id": incoming_id,
+                "raw_message": [{"type": "text", "data": user_text}],
+            }
+        )
+
+    prepare_results = await asyncio.gather(
+        *(
+            plugin.handle_before_reply_post_process(
+                response=reply_text,
+                session_id="stream-1",
+                reply_message_id=incoming_id,
+            )
+            for incoming_id, _user_text, reply_text in turns
+        )
+    )
+    assert all(result is not None and result["action"] == "continue" for result in prepare_results)
+
+    # 故意倒序发送，证明 READY 计划不是“每个 stream 只留最后一个”。
+    for incoming_id, _user_text, reply_text in reversed(turns):
+        outbound = _outbound_text_message(reply_text)
+        outbound["message_id"] = f"outgoing-{incoming_id}"
+        outbound["reply_to"] = incoming_id
+        build_result = await plugin.handle_after_build_message(
+            message=outbound,
+            stream_id="stream-1",
+            processed_plain_text=reply_text,
+        )
+        replaced = _message_from_hook_result(build_result, outbound)
+        assert build_result is not None and build_result["action"] == "continue"
+        assert len(replaced["raw_message"]) == 1
+        voice_component = replaced["raw_message"][0]
+        assert voice_component["type"] == "voice"
+        assert voice_component["data"] == reply_text
+        assert base64.b64decode(voice_component["binary_data_base64"]) == audio
+
+    assert len(plugin._inflight_artifacts) == 2
+
+
+@pytest.mark.asyncio
+async def test_ambiguous_same_stream_target_and_text_preserve_original_batch(
+    plugin_module: Any,
+    tmp_path: Path,
+) -> None:
+    """无法从出站载荷区分的并发计划宁可全部保留文字，也不能串用另一回合音频。"""
+
+    plugin = _prepare_plugin(plugin_module, tmp_path)
+    plugin.config.policy.mode = "requested"
+    plugin.config.emotion.mode = "fixed"
+    plugin.config.scene.mode = "fixed"
+    _rebuild_policy(plugin_module, plugin)
+    plugin._service = FakeService(b"RIFF" + b"\x2d" * 64)
+    reply_text = "两条并发回复恰好正文相同。"
+
+    await _prepare_replyer_turn(plugin, "请用语音回复", reply_text)
+    await _prepare_replyer_turn(plugin, "还是请用语音回复", reply_text)
+    assert len(plugin._replacement_plans) == 2
+
+    outbound = _outbound_text_message(reply_text)
+    build_result = await plugin.handle_after_build_message(
+        message=outbound,
+        stream_id="stream-1",
+        processed_plain_text=reply_text,
+    )
+
+    assert build_result is None
+    assert outbound["raw_message"] == [{"type": "text", "data": reply_text}]
+    assert plugin._replacement_plans == {}
+    assert plugin._inflight_artifacts == {}
+    await asyncio.gather(*list(plugin._background_tasks))
+    metadata_paths = list((tmp_path / "runtime" / "voice_artifacts").glob("*.json"))
+    assert len(metadata_paths) == 2
+    assert {
+        json.loads(path.read_text(encoding="utf-8"))["send_outcome"] for path in metadata_paths
+    } == {"skipped_stale"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("sent", "expected_outcome"), [(True, "sent"), (False, "failed")])
+async def test_after_send_only_commits_replacement_artifact_outcome(
+    plugin_module: Any,
+    tmp_path: Path,
+    sent: bool,
+    expected_outcome: str,
+) -> None:
+    """after_send 只提交已替换语音的终态，绝不再调用 send.custom 补发。"""
+
+    plugin = _prepare_plugin(plugin_module, tmp_path)
+    plugin.config.policy.mode = "requested"
+    plugin.config.emotion.mode = "fixed"
+    plugin.config.scene.mode = "fixed"
+    _rebuild_policy(plugin_module, plugin)
+    plugin._service = FakeService(b"RIFF" + b"\x22" * 64)
+    reply_text = "这是一整批回复。"
+    await _prepare_replyer_turn(plugin, "发条语音吧", reply_text)
+    outbound = _outbound_text_message(reply_text)
+    build_result = await plugin.handle_after_build_message(
+        message=outbound,
+        stream_id="stream-1",
+        processed_plain_text=reply_text,
+    )
+    replaced = _message_from_hook_result(build_result, outbound)
+
+    await plugin.handle_after_send(message=replaced, sent=sent)
+
+    assert _only_artifact_metadata(tmp_path)["send_outcome"] == expected_outcome
+    assert plugin.ctx.send.custom_calls == []
+    assert plugin.ctx.capability_calls == []
+
+
+@pytest.mark.asyncio
+async def test_after_send_keeps_inflight_lease_until_terminal_outcome_is_committed(
+    plugin_module: Any,
+    tmp_path: Path,
+) -> None:
+    """终态 sidecar 首次写失败时保留 lease，after_send 重试成功后才移除。"""
+
+    plugin = _prepare_plugin(plugin_module, tmp_path)
+    plugin.config.policy.mode = "requested"
+    plugin.config.emotion.mode = "fixed"
+    plugin.config.scene.mode = "fixed"
+    _rebuild_policy(plugin_module, plugin)
+    plugin._service = FakeService(b"RIFF" + b"\x2b" * 64)
+    reply_text = "终态写入失败后仍可重试。"
+    await _prepare_replyer_turn(plugin, "请发语音", reply_text)
+    outbound = _outbound_text_message(reply_text)
+    build_result = await plugin.handle_after_build_message(
+        message=outbound,
+        stream_id="stream-1",
+        processed_plain_text=reply_text,
+    )
+    replaced = _message_from_hook_result(build_result, outbound)
+    artifact_id = next(iter(plugin._inflight_artifacts))
+
+    store = plugin._artifact_store
+    real_record_outcome = store.record_outcome
+    attempts = 0
+
+    def fail_first_outcome(*args: Any, **kwargs: Any) -> Any:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise OSError("sidecar commit failed once")
+        return real_record_outcome(*args, **kwargs)
+
+    store.record_outcome = fail_first_outcome
+
+    await plugin.handle_after_send(message=replaced, sent=True)
+
+    assert artifact_id in plugin._inflight_artifacts
+    assert _only_artifact_metadata(tmp_path)["send_outcome"] == "staged"
+
+    await plugin.handle_after_send(message=replaced, sent=True)
+
+    assert artifact_id not in plugin._inflight_artifacts
+    assert attempts == 2
+    assert _only_artifact_metadata(tmp_path)["send_outcome"] == "sent"
+
+
+@pytest.mark.asyncio
+async def test_expired_ready_and_missing_after_send_artifacts_reach_terminal_states(
+    plugin_module: Any,
+    tmp_path: Path,
+) -> None:
+    """未进入发送或发送链未回调的产物会被维护任务终结，不会永久占用活动 lease。"""
+
+    plugin = _prepare_plugin(plugin_module, tmp_path)
+    plugin.config.policy.mode = "requested"
+    plugin.config.emotion.mode = "fixed"
+    plugin.config.scene.mode = "fixed"
+    _rebuild_policy(plugin_module, plugin)
+    plugin._service = FakeService(b"RIFF" + b"\x28" * 64)
+    reply_text = "需要追踪终态的完整回复。"
+
+    await _prepare_replyer_turn(plugin, "请用语音回复", reply_text)
+    plan_id, ready = next(iter(plugin._replacement_plans.items()))
+    plugin._replacement_plans[plan_id] = replace(ready, created_at=0.0)
+    await plugin._prune_replacement_plans()
+    await asyncio.gather(*list(plugin._background_tasks))
+    assert _only_artifact_metadata(tmp_path)["send_outcome"] == "skipped_stale"
+
+    await _prepare_replyer_turn(plugin, "请用语音回复", reply_text)
+    outbound = _outbound_text_message(reply_text)
+    await plugin.handle_after_build_message(
+        message=outbound,
+        stream_id="stream-1",
+        processed_plain_text=reply_text,
+    )
+    _artifact_id, inflight = next(iter(plugin._inflight_artifacts.items()))
+    inflight.started_at = 0.0
+    await plugin._prune_inflight_artifacts()
+    await asyncio.gather(*list(plugin._background_tasks))
+
+    metadata_paths = list((tmp_path / "runtime" / "voice_artifacts").glob("*.json"))
+    outcomes = {json.loads(path.read_text(encoding="utf-8"))["send_outcome"] for path in metadata_paths}
+    assert outcomes == {"skipped_stale", "interrupted"}
+    assert plugin._inflight_artifacts == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("transition", ["config_reload", "unload"])
+async def test_after_build_does_not_publish_claimed_plan_across_lifecycle_transition(
+    plugin_module: Any,
+    tmp_path: Path,
+    transition: str,
+) -> None:
+    """计划被 claim 后若配置代次或生命周期改变，不得继续发布旧语音。"""
+
+    plugin = _prepare_plugin(plugin_module, tmp_path)
+    plugin.config.policy.mode = "requested"
+    plugin.config.emotion.mode = "fixed"
+    plugin.config.scene.mode = "fixed"
+    _rebuild_policy(plugin_module, plugin)
+    plugin._service = FakeService(b"RIFF" + b"\x2c" * 64)
+    reply_text = "这条旧代次语音不能越过生命周期边界。"
+    await _prepare_replyer_turn(plugin, "请发语音", reply_text)
+    outbound = _outbound_text_message(reply_text)
+
+    claim_started = asyncio.Event()
+    release_claim = asyncio.Event()
+    real_claim = plugin._claim_track_and_build_replacement
+
+    async def block_before_claim(*args: Any, **kwargs: Any) -> Any:
+        claim_started.set()
+        await release_claim.wait()
+        return await real_claim(*args, **kwargs)
+
+    plugin._claim_track_and_build_replacement = block_before_claim
+    build_task = asyncio.create_task(
+        plugin.handle_after_build_message(
+            message=outbound,
+            stream_id="stream-1",
+            processed_plain_text=reply_text,
+        )
+    )
+    await claim_started.wait()
+
+    if transition == "config_reload":
+        plugin._schedule_config_reload = lambda target_epoch, task_name: None
+        await plugin.on_config_update("self", {}, "1.3.0")
+    else:
+        # 本测试只验证 after_build 生命周期边界；避免卸载额外触发服务替身行为。
+        plugin._service = None
+        await plugin.on_unload()
+
+    release_claim.set()
+    build_result = await build_task
+
+    assert build_result is None
+    assert plugin._inflight_artifacts == {}
+
+
+@pytest.mark.asyncio
+async def test_unload_marks_inflight_replacement_as_interrupted(
+    plugin_module: Any,
+    tmp_path: Path,
+) -> None:
+    """已经注入但缺少 after_send 回执的语音在卸载时记录 interrupted。"""
+
+    plugin = _prepare_plugin(plugin_module, tmp_path)
+    plugin.config.policy.mode = "requested"
+    plugin.config.emotion.mode = "fixed"
+    plugin.config.scene.mode = "fixed"
+    _rebuild_policy(plugin_module, plugin)
+    plugin._service = FakeService(b"RIFF" + b"\x2d" * 64)
+    reply_text = "已经注入但发送结果未知。"
+    await _prepare_replyer_turn(plugin, "请发语音", reply_text)
+    outbound = _outbound_text_message(reply_text)
+    build_result = await plugin.handle_after_build_message(
+        message=outbound,
+        stream_id="stream-1",
+        processed_plain_text=reply_text,
+    )
+    assert build_result is not None and build_result["action"] == "continue"
+    assert plugin._inflight_artifacts
+
+    plugin._service = None
+    await plugin.on_unload()
+
+    assert _only_artifact_metadata(tmp_path)["send_outcome"] == "interrupted"
+    assert plugin._inflight_artifacts == {}
+
+
+@pytest.mark.asyncio
+async def test_frequency_hit_replaces_whole_reply_with_one_base64_voice_component(
+    plugin_module: Any,
+    tmp_path: Path,
+) -> None:
+    """frequency 命中后语音替代整批文本，而不是在多个文字气泡后额外补发。"""
+
+    plugin = _prepare_plugin(plugin_module, tmp_path)
+    plugin.config.policy.mode = "frequency"
+    plugin.config.policy.frequency_probability = 1.0
+    plugin.config.emotion.mode = "fixed"
+    plugin.config.scene.mode = "fixed"
+    plugin.config.delivery.transport = "base64"
+    _rebuild_policy(plugin_module, plugin)
+    audio = b"RIFF" + b"\x23" * 64
+    service = FakeService(audio)
+    plugin._service = service
+    reply_text = "完整的第一段。完整的第二段。"
+
+    await _prepare_replyer_turn(plugin, "正常聊天", reply_text)
+    outbound = _outbound_text_message(
+        reply_text,
+        [
+            {"type": "text", "data": "完整的第一段。"},
+            {"type": "text", "data": "完整的第二段。"},
+        ],
+    )
+    build_result = await plugin.handle_after_build_message(
+        message=outbound,
+        stream_id="stream-1",
+        processed_plain_text=reply_text,
+    )
+    replaced = _message_from_hook_result(build_result, outbound)
+
+    assert len(replaced["raw_message"]) == 1
+    component = replaced["raw_message"][0]
+    assert _voice_component_type(component) == "voice"
+    assert component["data"] == reply_text
+    assert base64.b64decode(component["binary_data_base64"]) == audio
+    assert len(service.calls) == 1
+    assert service.calls[0]["text"] == reply_text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("mode", "probability", "user_text"),
+    [
+        ("requested", 0.25, "正常聊聊吧"),
+        ("frequency", 0.0, "正常聊聊吧"),
+        ("frequency", 1.0, "不要语音，只用文字回复"),
+    ],
+)
+async def test_policy_miss_or_deny_preserves_original_text_message(
+    plugin_module: Any,
+    tmp_path: Path,
+    mode: str,
+    probability: float,
+    user_text: str,
+) -> None:
+    """未命中和显式拒绝都不准备语音，也不改写原始文字消息。"""
+
+    plugin = _prepare_plugin(plugin_module, tmp_path)
+    plugin.config.policy.mode = mode
+    plugin.config.policy.frequency_probability = probability
+    plugin.config.emotion.mode = "fixed"
+    plugin.config.scene.mode = "fixed"
+    _rebuild_policy(plugin_module, plugin)
+    service = FakeService(b"RIFF" + b"\x24" * 64)
+    plugin._service = service
+    reply_text = "仍然发送这一整批文字。"
+
+    await _prepare_replyer_turn(plugin, user_text, reply_text)
+    outbound = _outbound_text_message(reply_text)
+    expected = json.loads(json.dumps(outbound, ensure_ascii=False))
+    build_result = await plugin.handle_after_build_message(
+        message=outbound,
+        stream_id="stream-1",
+        processed_plain_text=reply_text,
+    )
+
+    assert _message_from_hook_result(build_result, outbound) == expected
+    assert service.calls == []
+    assert list((tmp_path / "runtime" / "voice_artifacts").glob("*.json")) == []
+
+
+@pytest.mark.asyncio
+async def test_synthesis_failure_keeps_text_and_does_not_register_replacement(
+    plugin_module: Any,
+    tmp_path: Path,
+) -> None:
+    """发送前 TTS 失败时让原文字正常通过，不能留下会吞掉文本的半成品计划。"""
+
+    plugin = _prepare_plugin(plugin_module, tmp_path)
+    plugin.config.policy.mode = "requested"
+    plugin.config.emotion.mode = "fixed"
+    plugin.config.scene.mode = "fixed"
+    _rebuild_policy(plugin_module, plugin)
+    plugin._service = FailingService(b"RIFF" + b"\x25" * 64)
+    reply_text = "合成失败后要保留的文字。"
+
+    prepare_result = await _prepare_replyer_turn(plugin, "请语音回复", reply_text)
+    outbound = _outbound_text_message(reply_text)
+    expected = json.loads(json.dumps(outbound, ensure_ascii=False))
+    build_result = await plugin.handle_after_build_message(
+        message=outbound,
+        stream_id="stream-1",
+        processed_plain_text=reply_text,
+    )
+
+    assert prepare_result in (None, {"action": "continue"})
+    assert _message_from_hook_result(build_result, outbound) == expected
+    assert list((tmp_path / "runtime" / "voice_artifacts").glob("*.json")) == []
+    assert plugin.ctx.send.custom_calls == []
+
+
+@pytest.mark.asyncio
+async def test_replacement_requires_exact_complete_reply_and_skips_rich_message(
+    plugin_module: Any,
+    tmp_path: Path,
+) -> None:
+    """计划只匹配完整纯文本；分段文本或带图片消息不能被误吞。"""
+
+    plugin = _prepare_plugin(plugin_module, tmp_path)
+    plugin.config.policy.mode = "requested"
+    plugin.config.emotion.mode = "fixed"
+    plugin.config.scene.mode = "fixed"
+    _rebuild_policy(plugin_module, plugin)
+    plugin._service = FakeService(b"RIFF" + b"\x26" * 64)
+    reply_text = "完整回复包含两段。这里是第二段。"
+    await _prepare_replyer_turn(plugin, "用语音回答", reply_text)
+
+    fragment = _outbound_text_message("完整回复包含两段。")
+    fragment_result = await plugin.handle_after_build_message(
+        message=fragment,
+        stream_id="stream-1",
+        processed_plain_text="完整回复包含两段。",
+    )
+    assert _message_from_hook_result(fragment_result, fragment) == fragment
+
+    rich_message = _outbound_text_message(
+        reply_text,
+        [
+            {"type": "text", "data": reply_text},
+            {"type": "image", "data": "file:///tmp/example.png"},
+        ],
+    )
+    expected = json.loads(json.dumps(rich_message, ensure_ascii=False))
+    rich_result = await plugin.handle_after_build_message(
+        message=rich_message,
+        stream_id="stream-1",
+        processed_plain_text=reply_text,
+    )
+
+    assert _message_from_hook_result(rich_result, rich_message) == expected
+
+
+@pytest.mark.asyncio
+async def test_after_send_never_enqueues_plain_reply_for_tts(plugin_module: Any, tmp_path: Path) -> None:
+    """旧式“文字成功后再入队补发语音”路径必须彻底关闭。"""
 
     plugin = _prepare_plugin(plugin_module, tmp_path)
     plugin.config.policy.mode = "always"
-    plugin.config.emotion.mode = "fixed"
-    plugin._policy = plugin_module.VoicePolicy(
-        plugin.config.policy,
-        plugin.config.emotion,
-        plugin._bundle,
-        plugin.ctx.llm.generate,
-        plugin.config.scene,
-    )
-    await _mark_replyer_turn(plugin)
-    qq_text = {
-        "platform": "qq",
-        "session_id": "stream-1",
-        "message_id": "message-1",
-        "raw_message": [{"type": "text", "data": "最终回复"}],
-    }
-
-    await plugin.handle_after_send(message=qq_text, sent=False)
-    await plugin.handle_after_send(message={**qq_text, "platform": "console"}, sent=True)
+    plugin._turn_correlator.mark_reply("stream-1", "incoming-1", "完整回复")
     await plugin.handle_after_send(
-        message={**qq_text, "raw_message": [{"type": "voice", "data": ""}]},
-        sent=True,
-    )
-    assert plugin._queue.empty()
-
-    await plugin.handle_after_send(
-        message=qq_text,
+        message=_outbound_text_message("完整回复"),
         sent=True,
         typing=False,
         reply_message_id="incoming-1",
     )
-    job = plugin._queue.get_nowait()
-    assert job.text == "最终回复"
-    assert job.stream_id == "stream-1"
 
-
-@pytest.mark.asyncio
-async def test_after_send_deduplicates_message_id(plugin_module: Any, tmp_path: Path) -> None:
-    """同一平台、会话和消息 ID 只合成一次。"""
-
-    plugin = _prepare_plugin(plugin_module, tmp_path)
-    plugin.config.policy.mode = "always"
-    plugin.config.emotion.mode = "fixed"
-    plugin._policy = plugin_module.VoicePolicy(
-        plugin.config.policy,
-        plugin.config.emotion,
-        plugin._bundle,
-        plugin.ctx.llm.generate,
-        plugin.config.scene,
-    )
-    await _mark_replyer_turn(plugin)
-    message = {
-        "platform": "qq",
-        "session_id": "stream-1",
-        "message_id": "message-1",
-        "raw_message": [{"type": "text", "data": "不要重复"}],
-    }
-
-    await plugin.handle_after_send(message=message, sent=True, reply_message_id="incoming-1")
-    await plugin.handle_after_send(
-        message=message,
-        sent=True,
-        typing=True,
-        reply_message_id="incoming-1",
-    )
-
-    assert plugin._queue.qsize() == 1
+    assert plugin._queue.empty()
+    assert plugin.ctx.send.custom_calls == []
+    assert plugin.ctx.capability_calls == []
 
 
 def test_queue_capacity_updates_without_reloading_worker(plugin_module: Any, tmp_path: Path) -> None:
@@ -635,6 +1215,8 @@ async def test_reply_segments_reuse_one_policy_decision(plugin_module: Any, tmp_
     """同一 Replyer 逻辑回合的多个可见分段只调用一次分类模型。"""
 
     plugin = _prepare_plugin(plugin_module, tmp_path)
+    plugin.config.policy.mode = "appropriate"
+    _rebuild_policy(plugin_module, plugin)
     first = plugin_module.VoiceJob(
         "stream-1",
         "第一段",
@@ -705,6 +1287,7 @@ async def test_disabling_plugin_drops_queued_and_inflight_old_epoch_jobs(
     plugin = _prepare_plugin(plugin_module, tmp_path)
     plugin.config.policy.mode = "always"
     plugin.config.emotion.mode = "fixed"
+    _rebuild_policy(plugin_module, plugin)
     service = BlockingService(b"RIFF" + b"\x00" * 64)
     plugin._service = service
     plugin._worker_task = asyncio.create_task(plugin._voice_worker())
@@ -935,6 +1518,8 @@ async def test_config_epoch_prevents_stale_llm_decision_cache_collision(
     """配置在 LLM 等待期间更新时，旧 turn_id 的结果不能污染新关联器同名回合。"""
 
     plugin = _prepare_plugin(plugin_module, tmp_path)
+    plugin.config.policy.mode = "appropriate"
+    _rebuild_policy(plugin_module, plugin)
     started = asyncio.Event()
     release = asyncio.Event()
 

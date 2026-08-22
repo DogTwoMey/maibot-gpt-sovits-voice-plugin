@@ -15,10 +15,10 @@ import time
 import uuid
 
 
-SendOutcome = Literal["sent", "failed", "cancelled", "skipped_stale"]
+SendOutcome = Literal["sent", "failed", "interrupted", "cancelled", "skipped_stale"]
 
 _STAGED_OUTCOME = "staged"
-_FINAL_OUTCOMES: Set[str] = {"sent", "failed", "cancelled", "skipped_stale"}
+_FINAL_OUTCOMES: Set[str] = {"sent", "failed", "interrupted", "cancelled", "skipped_stale"}
 _KNOWN_OUTCOMES = _FINAL_OUTCOMES | {_STAGED_OUTCOME}
 _ARTIFACT_ID = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
@@ -223,7 +223,7 @@ class VoiceArtifactStore:
         artifact_id = artifact.id if isinstance(artifact, VoiceArtifact) else str(artifact)
         self._validate_artifact_id(artifact_id)
         normalized_error = self._normalize_error(error)
-        if outcome != "failed":
+        if outcome not in {"failed", "interrupted"}:
             normalized_error = None
 
         with self._lock:
@@ -338,7 +338,7 @@ class VoiceArtifactStore:
         self._cleanup_hidden_and_orphaned_files(now)
         records = self._load_records()
 
-        # staged 且不属于本进程活动 lease 的产物来自上次中断，保留但标为发送失败。
+        # staged 且不属于本进程活动 lease 的产物来自上次中断；无法判断平台是否已收到。
         recovered: List[_StoredArtifact] = []
         for record in records:
             if (
@@ -351,10 +351,10 @@ class VoiceArtifactStore:
             updated = dict(record.metadata)
             updated.update(
                 {
-                    "send_outcome": "failed",
+                    "send_outcome": "interrupted",
                     "updated_at": now,
                     "completed_at": now,
-                    "error": "进程重启前未记录发送终态",
+                    "error": "进程重启前未记录投递终态",
                     "recovered": True,
                 }
             )

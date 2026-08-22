@@ -1,5 +1,23 @@
 # 更新日志
 
+## 1.3.0 - 2026-08-22
+
+### 主要功能
+
+- 将自然回复从“文字发送后补一条聚合语音”改为整批媒介选择：一次回复只发送完整文字批次或一条 QQ 语音。
+- 新增发送前原位替换链路；用户明确要求语音、唱歌、朗读或声音表演时直接选择语音，`frequency` 命中时也以语音替代整批文字。
+- 默认策略改为 `requested`；保留 `never / appropriate / requested / frequency / always` 五档及可调概率、情绪、情景、推理和 SoX 参数。
+
+### 细节
+
+- 在 Replyer 完整正文进入后处理前完成策略、TTS、SoX 和 WAV 暂存；全部成功后才关闭本批次的文字切分，准备失败或超时则原样发送文字。
+- 在 `send_service.after_build_message` 的 EARLY 阶段注入标准 Base64 `VoiceComponent`，早于智能分段插件；组件正文保留完整回复供 Maisaka 历史使用，NapCat 只编码一条 `record`。
+- `send_service.after_send` 只提交已注入语音产物的 `sent / failed` 终态，不再从普通文字启动 TTS；缺失回执或卸载中断记为 `interrupted`。
+- `appropriate` 增加声音必要性的硬约束；普通问候、安慰、祝贺、亲密交流和明显情绪本身不再视为语音理由。
+- 新增 `delivery.replacement_prepare_timeout_seconds`；富媒体回复固定保留原批次，避免语音替换时丢失图片、表情或 @。
+- 语音已经注入后的平台投递失败只记录失败，不自动补发文字，避免 Planner 重试造成双发。
+- READY 计划与投递中 lease 使用原子状态转换，允许同一聊天流存在多个精确匹配的并发回复，并在配置热更新或卸载时阻止旧代次语音发布。
+
 ## 1.2.0 - 2026-08-21
 
 ### 主要功能

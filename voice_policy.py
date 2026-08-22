@@ -193,6 +193,27 @@ class TurnCorrelator:
         self._trim(self._pending)
         return turn_id
 
+    def prepare_reply(
+        self,
+        stream_id: str,
+        reply_message_id: str,
+        reply_text: str = "",
+        now: Optional[float] = None,
+    ) -> TurnContext:
+        """建立回复窗口并返回可用于整批媒介决策的不可变上下文。"""
+
+        turn_id = self.mark_reply(stream_id, reply_message_id, reply_text, now)
+        normalized_stream_id = str(stream_id or "").strip()
+        pending = self._pending[normalized_stream_id]
+        return TurnContext(
+            turn_id=turn_id,
+            stream_id=normalized_stream_id,
+            user_text=pending.user_text,
+            reply_text=pending.reply_text,
+            chat_type=pending.chat_type,
+            is_mentioned=pending.is_mentioned,
+        )
+
     def accept_sent(
         self,
         stream_id: str,
@@ -461,6 +482,11 @@ class VoicePolicy:
                 '"emotion_confidence":0.0,"scene":"speech","scene_confidence":0.0,'
                 '"reason":"不超过30字"}',
                 f"本次是否必须发声：{'是；speak 必须为 true' if force_speak else '否；按语音预期判断'}",
+                (
+                    "声音必要性硬规则：当本次不是必须发声时，只有声音媒介本身承载文字无法替代的信息才可 "
+                    "speak=true，例如发音示范、声音表演或必须听见的语气；普通问候、安慰、庆祝、亲密交流、"
+                    "角色扮演和明显情绪本身一律不构成理由。此规则优先于下面的可配置语音预期。"
+                ),
                 f"语音预期：{self.policy.expectation}",
                 f"情绪预期：{self.emotion.expectation}",
                 f"情景预期：{self.scene.expectation}",

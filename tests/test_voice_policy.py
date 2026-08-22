@@ -106,6 +106,25 @@ async def test_never_and_requested_modes_do_not_call_llm(plugin_module: Any, tmp
 
 
 @pytest.mark.asyncio
+async def test_requested_mode_treats_singing_and_vocal_performance_as_voice_requests(
+    plugin_module: Any,
+    tmp_path: Path,
+) -> None:
+    """唱、哼、朗读和耳语属于声音表达请求，不需要额外指令入口。"""
+
+    policy_module = __import__(f"{plugin_module.__name__}.voice_policy", fromlist=["voice_policy"])
+    policy, config, calls = _make_policy(plugin_module, tmp_path, [])
+    config.policy.mode = "requested"
+    config.emotion.mode = "fixed"
+    config.scene.mode = "fixed"
+    policy = policy_module.VoicePolicy(config.policy, config.emotion, policy.bundle, policy.llm_generate, config.scene)
+
+    for user_text in ("唱一段给我听", "哼一下吧", "朗读这一句", "悄悄说给我听"):
+        assert (await policy.decide(_context(policy_module, user_text=user_text))).speak is True
+    assert calls == []
+
+
+@pytest.mark.asyncio
 async def test_frequency_probability_has_exact_boundaries(plugin_module: Any, tmp_path: Path) -> None:
     """概率 0 永不触发、概率 1 总是触发，且固定情绪无需 LLM。"""
 
@@ -133,12 +152,16 @@ async def test_appropriate_and_auto_emotion_share_one_llm_call(plugin_module: An
         "success": True,
         "response": (
             '{"speak":true,"voice_confidence":0.91,"profile":"happy","emotion_confidence":0.84,'
-            '"scene":"stage","scene_confidence":0.83,"reason":"庆祝语境"}'
+            '"scene":"stage","scene_confidence":0.83,"reason":"发音示范"}'
         ),
     }
-    policy, _, calls = _make_policy(plugin_module, tmp_path, [response])
+    policy, config, calls = _make_policy(plugin_module, tmp_path, [response])
+    config.policy.mode = "appropriate"
+    policy = policy_module.VoicePolicy(config.policy, config.emotion, policy.bundle, policy.llm_generate, config.scene)
 
-    decision = await policy.decide(_context(policy_module, user_text="我通过考试啦", reply_text="太好了，真为你开心！"))
+    decision = await policy.decide(
+        _context(policy_module, user_text="这个词怎么念", reply_text="我示范一下这个词的读音。")
+    )
 
     assert decision.speak is True
     assert decision.profile == "happy"
@@ -147,6 +170,7 @@ async def test_appropriate_and_auto_emotion_share_one_llm_call(plugin_module: An
     assert len(calls) == 1
     assert calls[0]["model"] == "utils"
     assert calls[0]["temperature"] == 0.0
+    assert "普通问候、安慰、庆祝" in calls[0]["prompt"]
 
 
 @pytest.mark.asyncio
@@ -229,11 +253,13 @@ async def test_appropriate_mode_does_not_guess_when_situation_model_fails(
     """appropriate 的核心门控失败时保持纯文字并让错误完整暴露。"""
 
     policy_module = __import__(f"{plugin_module.__name__}.voice_policy", fromlist=["voice_policy"])
-    policy, _, _ = _make_policy(
+    policy, config, _ = _make_policy(
         plugin_module,
         tmp_path,
         [{"success": False, "error": "utils unavailable"}],
     )
+    config.policy.mode = "appropriate"
+    policy = policy_module.VoicePolicy(config.policy, config.emotion, policy.bundle, policy.llm_generate, config.scene)
 
     with pytest.raises(policy_module.VoicePolicyError, match="utils unavailable"):
         await policy.decide(_context(policy_module))

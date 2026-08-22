@@ -1,8 +1,8 @@
 {
   "manifest_version": 2,
-  "version": "1.2.0",
+  "version": "1.3.0",
   "name": "GPT-SoVITS QQ 语音",
-  "description": "按聊天情景、用户请求或可调频率，将 Replyer 最终文本交给本地 GPT-SoVITS，可选情绪场景与 SoX 母带，并通过 NapCat 自然补发 QQ 语音。",
+  "description": "按用户请求、声音必要情景或可调概率，在发送前用本地 GPT-SoVITS QQ 语音替代整批 Replyer 文字，支持情绪场景、SoX 母带和短期产物追踪。",
   "author": {
     "name": "MeyLin",
     "url": "https://github.com/DogTwoMey"

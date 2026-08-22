@@ -14,10 +14,11 @@ def test_config_toml_matches_strong_typed_defaults(plugin_module: Any) -> None:
         config_data = tomllib.load(config_file)
 
     assert config_data == plugin_module.GPTSoVITSVoicePlugin.build_default_config()
+    assert config_data["policy"]["mode"] == "requested"
 
 
 def test_components_declare_natural_reply_hooks_and_operator_commands(plugin_module: Any) -> None:
-    """自然语音使用四 Hook 精确关联，管理入口均要求 operator。"""
+    """自然语音在发送前原子换媒体，after_send 只观察该媒体的终态。"""
 
     plugin = plugin_module.create_plugin()
     components = plugin.get_components()
@@ -27,7 +28,12 @@ def test_components_declare_natural_reply_hooks_and_operator_commands(plugin_mod
     assert hook["metadata"]["hook"] == "send_service.after_send"
     assert hook["metadata"]["mode"] == "blocking"
     assert hook["metadata"]["order"] == "late"
-    assert hook["metadata"]["timeout_ms"] == 1000
+    assert hook["metadata"]["timeout_ms"] >= 1000
+
+    replacement_hook = by_name["gpt_sovits_voice_replace_batch"]
+    assert replacement_hook["metadata"]["hook"] == "send_service.after_build_message"
+    assert replacement_hook["metadata"]["mode"] == "blocking"
+    assert replacement_hook["metadata"]["order"] == "early"
 
     inbound_hook = by_name["gpt_sovits_voice_capture_inbound"]
     assert inbound_hook["metadata"]["hook"] == "chat.receive.after_process"
@@ -39,10 +45,11 @@ def test_components_declare_natural_reply_hooks_and_operator_commands(plugin_mod
     assert command_hook["metadata"]["mode"] == "blocking"
     assert command_hook["metadata"]["order"] == "early"
 
-    reply_hook = by_name["gpt_sovits_voice_mark_replyer_turn"]
+    reply_hook = by_name["gpt_sovits_voice_prepare_replacement"]
     assert reply_hook["metadata"]["hook"] == "maisaka.reply.before_post_process"
     assert reply_hook["metadata"]["mode"] == "blocking"
     assert reply_hook["metadata"]["order"] == "late"
+    assert reply_hook["metadata"]["timeout_ms"] > 1000
 
     for command_name in ["voice_status", "voice_test", "voice_reload"]:
         assert by_name[command_name]["metadata"]["permission"] == "operator"

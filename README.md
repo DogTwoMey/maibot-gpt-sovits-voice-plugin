@@ -1,6 +1,6 @@
 # GPT-SoVITS QQ 语音插件
 
-让 MaiBot 的语音像普通回复一样自然进入聊天流。插件会在 Replyer 的文字真正发送成功后，按配置判断这次是否适合发声，再调用本机 GPT-SoVITS 合成并通过内置 NapCat Adapter 补发 QQ 语音；日常使用不需要输入命令，也不修改 MaiBot、NapCatQQ 或 Adapter 主程序。
+让 MaiBot 在每个完整 Replyer 回复中先选择“文字”或“语音”，而不是发完一批文字后再补一条聚合语音。用户明确要求语音、朗读、唱歌或声音表演时可以直接发声；可选概率模式命中时，也用一条 QQ 语音替代整批文字。日常使用不需要命令，也不修改 MaiBot、NapCatQQ 或 Adapter 主程序。
 
 ## 实际链路
 
@@ -9,17 +9,17 @@
   -> chat.receive.after_process：只记录当前用户自己的顶层文本
   -> chat.command.before_execute：命中命令时按真实消息 ID 移除该快照
   -> Planner 调用 reply 工具
-  -> maisaka.reply.before_post_process：标记 Replyer 逻辑回复
-  -> Replyer 后处理并成功发送最终 TextComponent
-  -> send_service.after_send：关联实际可见分段并快速入队
-  -> 五档频率策略 + 情绪 profile + 表达 scene（一次分类）
+  -> maisaka.reply.before_post_process：对完整回复执行五档媒介策略 + 情绪 profile + scene
   -> 独占 GPT-SoVITS api_v2.py POST /tts
   -> 可选固定 allowlist SoX 场景母带
   -> 原子暂存最终 WAV + JSON sidecar + 有界 JSONL 生命周期日志
+  -> 准备成功：关闭本批次文字切分；失败/超时：原完整文字继续发送
+  -> send_service.after_build_message EARLY：在智能分段前原位替换为一条语音
   -> NapCat Adapter -> OneBot record -> QQ 语音
+  -> send_service.after_send：只记录该 WAV 的 sent / failed 终态；失联投递记为 interrupted
 ```
 
-Planner 正文属于内部推理，不会直接发给用户，因此插件不会朗读或泄露 Planner 思考。策略判断使用 Replyer 的完整候选正文，每个逻辑回复只判断一次；TTS 使用实际发送成功的最终文本，引用回复也不会把被引用正文读出来。群聊上下文按 Replyer 实际回复的入站 `message_id` 精确关联，不会把同群另一位用户刚发的“要/不要语音”套到当前回复。管理员命令只负责诊断，不是触发自然语音的入口。
+Planner 正文属于内部推理，不会直接发给用户，因此插件不会朗读或泄露 Planner 思考。策略和 TTS 都以完整 Replyer 回复为单位执行一次；语音命中后不会再产生该批次的首段或后续文字，QQ 客户端自身显示的语音转写不属于机器人补发。引用回复不会把被引用正文读出来。群聊上下文按 Replyer 实际回复的入站 `message_id` 精确关联，不会把同群另一位用户刚发的“要/不要语音”套到当前回复。
 
 ## 自然语音频率
 
@@ -28,21 +28,21 @@ Planner 正文属于内部推理，不会直接发给用户，因此插件不会
 | 模式 | 行为 |
 | --- | --- |
 | `never` | 从不发送自动语音 |
-| `appropriate` | 默认；由 MaiBot `utils` 模型结合用户消息、完整回复、聊天类型和 `expectation` 判断 |
-| `requested` | 只有用户当前消息明确要求语音时发送 |
-| `frequency` | 以 `frequency_probability` 对每个逻辑回复做一次稳定概率抽样 |
-| `always` | 每个符合长度和平台门限的 Replyer 文本都发送语音 |
+| `appropriate` | 仅当声音本身承载文字无法替代的信息时，由 MaiBot `utils` 模型选择语音 |
+| `requested` | 默认；只有用户当前消息明确要求语音、朗读、唱歌等声音表达时选择语音 |
+| `frequency` | 以 `frequency_probability` 对每个完整逻辑回复做一次稳定概率抽样，命中后整批替换 |
+| `always` | 每个符合长度和平台门限的纯文本 Replyer 回复都由语音替代 |
 
-用户明确说“不要语音”“只用文字回复”或 “text only” 时，拒绝规则优先于除 `never` 外的所有触发；“请语音回复一下”等明确要求会直接触发 `appropriate`、`requested` 和 `frequency`。请求与拒绝表达可通过 `request_patterns`、`deny_patterns` 调整。
+用户明确说“不要语音”“只用文字回复”或 “text only” 时，拒绝规则优先于所有发声触发；“请语音回复一下”“唱一段”“读给我听”等明确要求会直接触发 `appropriate`、`requested` 和 `frequency`。请求与拒绝表达可通过 `request_patterns`、`deny_patterns` 调整。`frequency` 的抽样对同一逻辑回复保持稳定，不会因为智能分段或重试重复掷骰。
 
 `appropriate` 的主要高级参数：
 
-- `expectation`：什么情景下语音才算自然；
+- `expectation`：声音必要性硬门槛之外的附加预期；普通问候、安慰、祝贺、亲密交流或明显情绪本身不会触发；
 - `decision_model`、`decision_temperature`、`decision_max_tokens`：MaiBot 决策模型任务与采样参数；
 - `minimum_voice_confidence`：低于该置信度时保留纯文字；
-- `context_ttl_seconds`、`reply_window_seconds`：用户消息与 Replyer 最终发送的关联窗口；每个成功分段会续期后一个窗口。
+- `context_ttl_seconds`、`reply_window_seconds`：用户消息、完整回复和发送前替换计划的关联窗口。
 
-决策模型或 TTS 失败不会撤回已经发送的文字，具体错误会写入插件日志和 `/voice_status`。
+`delivery.replacement_prepare_timeout_seconds` 控制媒介决策、TTS、SoX 与暂存的总等待时间。任一步失败或超时都不会改写发送消息，原完整文字批次会自然继续；含图片、表情或 @ 的富媒体回复也固定保持原样。
 
 ## 情绪、表达情景与推理参数
 
@@ -83,11 +83,11 @@ output_bits = 16
 profile_override = "auto"
 ```
 
-`profile_override="auto"` 跟随模型选择的 scene；其他值只建议用于诊断。SoX 使用无 shell 子进程，输出会再次校验 WAV 结构、体积、位深、采样率、声道、时长和削波。启用后找不到二进制、出现非零退出或复验失败时，本条语音不会发送，已经发出的文字仍保留，错误会出现在日志和 `/voice_status`。本机没有把 SoX 加入 `PATH`，但已验证上述 `sox_ng.exe` 绝对路径可用。
+`profile_override="auto"` 跟随模型选择的 scene；其他值只建议用于诊断。SoX 使用无 shell 子进程，输出会再次校验 WAV 结构、体积、位深、采样率、声道、时长和削波。启用后找不到二进制、出现非零退出或复验失败时，本条语音计划不会提交，原文字批次仍会发送，错误会出现在日志和 `/voice_status`。
 
 ## 短期产物追踪
 
-每次 GPT-SoVITS（含可选 SoX）得到最终 WAV 后，插件都会先原子提交一组同名产物，再尝试 QQ 投递。`voiceurl` 与 Base64 共用这条路径；投递失败、任务取消或配置代次已经变化时，WAV 仍保留并在 sidecar 中标记 `failed / cancelled / skipped_stale`。
+每次 GPT-SoVITS（含可选 SoX）得到最终 WAV 后，插件都会先原子提交一组同名产物，再尝试 QQ 投递。自然回复替换与管理员直测共用这条路径；投递失败、回执失联、任务取消或配置代次已经变化时，WAV 仍保留并在 sidecar 中标记 `failed / interrupted / cancelled / skipped_stale`。
 
 默认目录为 MaiBot 运行目录下的 `voice_artifacts`：
 
@@ -201,15 +201,17 @@ $python = Join-Path $pipeline '.venv\Scripts\python.exe'
 - `/voice_test <文本>`：强制测试默认 profile，不改变自然语音策略；
 - `/voice_reload`：重启独占 API，或重新固定共享服务权重。
 
-三个命令都要求 operator 权限，其文字回执带内部标记，不会再次进入 TTS 队列。
+三个命令都要求 operator 权限，其文字回执带内部标记，不会参与自然语音替换。
 
 ## QQ 传输与失败语义
 
-同机 NapCat 默认使用 `voiceurl`：Adapter 收到 `file:///D:/.../voice_artifacts/<artifact_id>.wav` 后交给 NapCat 转为 QQ Silk；文件默认可追踪 900 秒，且发送返回后至少保留 180 秒。Docker、远程 NapCat 或文件 ACL 不共享时改用 `delivery.transport="base64"`，但最终 WAV 与发送结果仍会在插件侧短期暂存。
+自然回复替换固定使用标准 Base64 `VoiceComponent`：组件的 `content` 保存完整回复供 Maisaka 历史和后续对话使用，NapCat Adapter 有音频负载时只会编码一条 `record(base64://...)`，不会把正文再发成 QQ 文字。`max_audio_bytes` 默认 10 MB，为 16 MB 插件 RPC 帧保留编码余量。
 
-单 worker 将 GPU 推理和 SoX 并发限制为 1 并保持队列顺序。配置更新时会先关闭新任务入口、清空旧队列并在后台构建新运行时；只有新模型、scene/rendering 与可选 SoX 验证成功才原子发布新的活动代次，失败则保持关闭并在 `/voice_status` 暴露错误。切换为 `never` 或禁用后，即使旧任务正在推理，完成后也不会继续投递 QQ 语音。队列满、决策超时、模型启动失败、HTTP 非音频响应、截断 WAV、SoX 失败、体积超限或 QQ 投递失败都会记录明确错误；已经成功发送的原文字不会丢失。插件卸载时只关闭自己启动的 API，不关闭显式复用的共享服务；即使卸载任务被取消，也会等待专用进程完成 terminate/kill 回收后再退出。
+`delivery.transport` 只控制管理员 `/voice_test` 等直接投递：同机 NapCat 可使用 `voiceurl`，Adapter 收到 `file:///.../voice_artifacts/<artifact_id>.wav` 后交给 NapCat 转为 QQ Silk；跨主机或文件 ACL 不共享时使用 `base64`。无论哪种路径，最终 WAV 与发送结果都会在插件侧短期暂存。
 
-当前公共 Hook 尚未提供跨 Replyer 与发送链路贯穿的 `logical_reply_id / segment_index`。插件以真实入站消息 ID 建立首段，再要求后续 `typing` 分段引用原始目标或上一条成功分段，并按每个成功分段续期；这能排除大部分同流第三方发送。若第三方分段插件把已开始回复的后续失败段改成 `typing=false` 再重试，插件会保守地不吸收这条来源不明的重试，原文字不受影响。
+自然回复在发送前同步准备，服务锁保证同一 GPT-SoVITS 实例不会并发切权重；管理员 `/voice_test` 仍使用单 worker 队列。配置更新时会关闭新计划入口、终结旧 READY 产物并在后台构建新运行时；只有新模型、scene/rendering 与可选 SoX 验证成功才发布新的活动代次。切换为 `never` 或禁用后，旧代次产物不会继续注入 QQ。
+
+准备阶段的决策超时、模型启动失败、HTTP 非音频响应、截断 WAV、SoX 失败、体积超限或暂存失败都会记录明确错误并保留原文字。语音已经原位注入后，如果 Platform IO 或 NapCat 投递失败，artifact 会标记为 `failed`，插件不会再主动补发文字；这是为了避免 Planner 重试时同时出现重复语音和重复文字。插件卸载时只关闭自己启动的 API，不关闭显式复用的共享服务。
 
 ## 开发验证
 

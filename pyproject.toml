@@ -1,7 +1,7 @@
 [project]
 name = "maibot-gpt-sovits-voice-plugin"
-version = "1.2.0"
-description = "为 MaiBot Replyer 最终回复自然补发本地 GPT-SoVITS QQ 语音"
+version = "1.3.0"
+description = "为 MaiBot Replyer 完整回复选择文字或本地 GPT-SoVITS QQ 语音"
 readme = "README.md"
 requires-python = ">=3.12"
 license = "MIT"

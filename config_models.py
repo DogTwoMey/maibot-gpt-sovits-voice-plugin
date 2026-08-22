@@ -13,7 +13,7 @@ class PluginSectionConfig(PluginConfigBase):
     __ui_order__ = 0
 
     enabled: bool = Field(default=True, description="是否启用 GPT-SoVITS QQ 语音插件")
-    config_version: str = Field(default="1.2.0", description="配置版本")
+    config_version: str = Field(default="1.3.0", description="配置版本")
 
 
 class ProviderConfig(PluginConfigBase):
@@ -77,8 +77,11 @@ class VoicePolicyConfig(PluginConfigBase):
     __ui_order__ = 3
 
     mode: Literal["never", "appropriate", "requested", "frequency", "always"] = Field(
-        default="appropriate",
-        description="never 从不；appropriate 情景合适；requested 用户要求；frequency 按概率；always 总是",
+        default="requested",
+        description=(
+            "整批回复的媒介选择：never 从不；appropriate 仅声音不可替代时；requested 用户要求；"
+            "frequency 按概率；always 总是。命中时语音替代整批文字"
+        ),
     )
     frequency_probability: float = Field(
         default=0.25,
@@ -88,10 +91,10 @@ class VoicePolicyConfig(PluginConfigBase):
     )
     expectation: str = Field(
         default=(
-            "语音应像自然聊天中的偶发表达：在问候、安慰、祝贺、亲密交流、角色扮演或情绪明显时使用；"
-            "普通事实说明、长列表、代码、链接和例行回执保持文字。"
+            "只有声音本身承载了文字无法替代的信息时才使用语音，例如明确的朗读、耳语、发音示范或声音表演；"
+            "普通问候、安慰、祝贺、亲密交流、情绪表达、事实说明、列表、代码和链接保持文字。"
         ),
-        description="appropriate 模式的全局语音预期；会交给决策模型",
+        description="appropriate 模式的附加语音预期；声音必要性的硬门槛不会被此项放宽",
     )
     decision_model: str = Field(default="utils", description="MaiBot 模型任务名，用于情景与情绪分类")
     decision_temperature: float = Field(default=0.0, ge=0.0, le=2.0, description="决策模型温度")
@@ -268,12 +271,21 @@ class DeliveryConfig(PluginConfigBase):
     platforms: List[str] = Field(default_factory=lambda: ["qq"], description="启用自然语音的平台列表")
     transport: Literal["voiceurl", "base64"] = Field(
         default="voiceurl",
-        description="语音传输方式：本机 NapCat 使用 voiceurl，跨主机部署使用 base64",
+        description=(
+            "管理员直测的语音传输方式：本机 NapCat 使用 voiceurl，跨主机使用 base64；"
+            "自然回复为保留 Maisaka 完整正文而固定使用标准 Base64 VoiceComponent"
+        ),
     )
     min_text_length: int = Field(default=1, ge=1, le=100, description="自动合成的最短文本长度")
     max_text_length: int = Field(default=500, ge=1, le=5000, description="自动合成的最长文本长度")
     queue_capacity: int = Field(default=8, ge=1, le=100, description="后台策略与 TTS 队列容量")
     dedupe_capacity: int = Field(default=512, ge=16, le=10000, description="出站消息去重记录容量")
+    replacement_prepare_timeout_seconds: float = Field(
+        default=60.0,
+        ge=5.0,
+        le=300.0,
+        description="整批回复语音决策、TTS、SoX 与暂存的总超时；超时后保留原文字批次",
+    )
     max_audio_bytes: int = Field(
         default=10_000_000,
         ge=100_000,

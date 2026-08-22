@@ -204,6 +204,7 @@ def test_sidecar_and_event_log_never_store_original_text(
     [
         ("sent", None),
         ("failed", "NapCat unavailable"),
+        ("interrupted", "插件卸载时投递结果未知"),
         ("cancelled", None),
         ("skipped_stale", None),
     ],
@@ -265,6 +266,37 @@ def test_record_outcome_replace_failure_keeps_readable_staged_sidecar(
     assert metadata["send_outcome"] == "staged"
     assert artifact.path.is_file()
     assert not list(tmp_path.glob("*.partial"))
+
+
+def test_startup_recovery_marks_unfinished_staged_artifact_interrupted(
+    artifacts_module: ModuleType,
+    tmp_path: Path,
+) -> None:
+    """新进程无法确认旧 staged 产物是否已送达，必须记录 interrupted 而非明确失败。"""
+
+    clock = FakeClock()
+    first_store = _store(
+        artifacts_module,
+        tmp_path,
+        clock=clock,
+        retention_seconds=1_000.0,
+        napcat_protection_seconds=30.0,
+    )
+    artifact = first_store.stage(b"RIFF" + b"\x2f" * 64, _trace(artifacts_module))
+
+    recovered_store = _store(
+        artifacts_module,
+        tmp_path,
+        clock=clock,
+        retention_seconds=1_000.0,
+        napcat_protection_seconds=30.0,
+    )
+    recovered_store.maintain()
+
+    metadata = _metadata(artifact)
+    assert metadata["send_outcome"] == "interrupted"
+    assert metadata["recovered"] is True
+    assert metadata["error"] == "进程重启前未记录投递终态"
 
 
 def test_record_outcome_event_failure_keeps_committed_sent_sidecar(

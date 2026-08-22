@@ -3,7 +3,8 @@
 from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Dict, Optional, Set, Tuple
+from time import monotonic
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 from uuid import uuid4
 
 import asyncio
@@ -17,9 +18,12 @@ from .voice_artifacts import ArtifactTrace, VoiceArtifact, VoiceArtifactStore
 from .voice_bundle import VoiceBundle, load_voice_bundle
 from .voice_policy import TurnCorrelator, VoiceContext, VoiceDecision, VoicePolicy
 from .voice_scenes import SCENE_CATALOG_ID
-from .voice_service import GPTSoVITSError, GPTSoVITSService, extract_text_segments, message_has_voice_component
+from .voice_service import GPTSoVITSError, GPTSoVITSService, extract_text_segments
 
 _CONTROL_TEXT_MARKER = "[dogtwomey.gpt-sovits-voice-plugin:control]"
+_REPLACEMENT_ARTIFACT_KEY = "gpt_sovits_voice_artifact_id"
+_REPLACEMENT_PLAN_KEY = "gpt_sovits_voice_plan_id"
+_REPLACEMENT_TURN_KEY = "gpt_sovits_voice_turn_id"
 
 
 @dataclass(frozen=True)
@@ -41,8 +45,31 @@ class VoiceJob:
     forced_scene: str = ""
 
 
+@dataclass(frozen=True)
+class VoiceReplacementPlan:
+    """一条已经完成 TTS、等待原位替换整批文本的语音计划。"""
+
+    id: str
+    reply_message_id: str
+    reply_text: str
+    job: VoiceJob
+    decision: VoiceDecision
+    artifact: VoiceArtifact
+    audio_bytes: bytes
+    created_at: float
+
+
+@dataclass
+class InflightVoiceArtifact:
+    """一条已经注入出站消息、等待可靠终态提交的语音产物。"""
+
+    artifact: VoiceArtifact
+    started_at: float
+    pending_outcome: Optional[Tuple[str, str]] = None
+
+
 class GPTSoVITSVoicePlugin(MaiBotPlugin):
-    """把 QQ 实际成功发送的文本异步补发为 GPT-SoVITS 语音。"""
+    """在完整 Replyer 批次中选择文字或 GPT-SoVITS QQ 语音。"""
 
     config_model = GPTSoVITSVoicePluginConfig
 
@@ -60,8 +87,11 @@ class GPTSoVITSVoicePlugin(MaiBotPlugin):
         self._background_tasks: Set[asyncio.Task[Any]] = set()
         self._prewarm_task: Optional[asyncio.Task[None]] = None
         self._config_reload_task: Optional[asyncio.Task[None]] = None
-        self._dedupe: OrderedDict[str, None] = OrderedDict()
         self._turn_decisions: OrderedDict[Tuple[int, str], VoiceDecision] = OrderedDict()
+        self._replacement_state_guard = asyncio.Lock()
+        self._replacement_plans: OrderedDict[str, VoiceReplacementPlan] = OrderedDict()
+        self._inflight_artifacts: OrderedDict[str, InflightVoiceArtifact] = OrderedDict()
+        self._inflight_outcome_tasks: Dict[str, asyncio.Task[None]] = {}
         self._config_epoch = 0
         self._active_config_epoch = 0
         self._artifact_applied_epoch = 0
@@ -115,6 +145,8 @@ class GPTSoVITSVoicePlugin(MaiBotPlugin):
 
         self._closing = True
         self._config_reload_pending = True
+        await self._discard_all_replacement_plans("cancelled")
+        await self._discard_inflight_artifacts()
         if self._worker_task is not None:
             self._worker_task.cancel()
             await asyncio.gather(self._worker_task, return_exceptions=True)
@@ -125,6 +157,7 @@ class GPTSoVITSVoicePlugin(MaiBotPlugin):
         if self._background_tasks:
             await asyncio.gather(*self._background_tasks, return_exceptions=True)
         self._background_tasks.clear()
+        self._inflight_outcome_tasks.clear()
         self._prewarm_task = None
         self._config_reload_task = None
 
@@ -154,6 +187,7 @@ class GPTSoVITSVoicePlugin(MaiBotPlugin):
         target_epoch = self._config_epoch
         self._config_reload_pending = True
         artifact_settings = self._artifact_settings()
+        await self._discard_all_replacement_plans("skipped_stale")
         discarded_jobs = self._discard_queued_jobs()
         if discarded_jobs:
             self.ctx.logger.info("配置更新已丢弃 %s 条旧代次 TTS 任务", discarded_jobs)
@@ -221,11 +255,11 @@ class GPTSoVITSVoicePlugin(MaiBotPlugin):
 
     @HookHandler(
         "maisaka.reply.before_post_process",
-        name="gpt_sovits_voice_mark_replyer_turn",
-        description="在 Replyer 最终候选进入文本后处理前建立逻辑回复窗口",
+        name="gpt_sovits_voice_prepare_replacement",
+        description="以完整 Replyer 回复为单位决策并准备语音替换；失败时保留原文字批次",
         mode=HookMode.BLOCKING,
         order=HookOrder.LATE,
-        timeout_ms=1000,
+        timeout_ms=310000,
         error_policy=ErrorPolicy.SKIP,
     )
     async def handle_before_reply_post_process(
@@ -233,11 +267,11 @@ class GPTSoVITSVoicePlugin(MaiBotPlugin):
         response: str = "",
         session_id: str = "",
         reply_message_id: str = "",
+        reply_tool_args: Optional[Dict[str, Any]] = None,
         **kwargs: Any,
-    ) -> None:
-        """标记 Replyer 来源；实际朗读内容仍以后续成功发送的文本为准。"""
+    ) -> Optional[Dict[str, Any]]:
+        """先准备最终 WAV；只有成功后才把本批次固定为单个语音候选。"""
 
-        del kwargs
         if (
             self._closing
             or self._config_reload_pending
@@ -246,92 +280,178 @@ class GPTSoVITSVoicePlugin(MaiBotPlugin):
         ):
             return None
         correlator = self._turn_correlator
-        if correlator is not None:
-            correlator.mark_reply(session_id, reply_message_id, response)
-        return None
+        if correlator is None:
+            return None
+        turn_context = correlator.prepare_reply(session_id, reply_message_id, response)
+        if self._reply_uses_rich_attachments(reply_tool_args):
+            self.ctx.logger.debug("语音替换跳过富媒体回复: stream=%s turn=%s", session_id, turn_context.turn_id)
+            return None
+
+        normalized_response = response.strip()
+        text_length = len(normalized_response)
+        if text_length < self.config.delivery.min_text_length:
+            return None
+        if text_length > self.config.delivery.max_text_length:
+            self.ctx.logger.warning(
+                "语音替换跳过过长回复: chars=%s max=%s stream=%s",
+                text_length,
+                self.config.delivery.max_text_length,
+                session_id,
+            )
+            return None
+
+        plan_id = uuid4().hex
+        job = VoiceJob(
+            stream_id=turn_context.stream_id,
+            text=normalized_response,
+            message_id=plan_id,
+            source="replyer_replacement",
+            config_epoch=self._active_config_epoch,
+            turn_id=turn_context.turn_id,
+            user_text=turn_context.user_text,
+            decision_text=normalized_response,
+            chat_type=turn_context.chat_type,
+            is_mentioned=turn_context.is_mentioned,
+        )
+        try:
+            plan = await asyncio.wait_for(
+                self._prepare_voice_replacement(job, reply_message_id, plan_id),
+                timeout=self.config.delivery.replacement_prepare_timeout_seconds,
+            )
+        except TimeoutError as exc:
+            self._record_error(
+                f"语音替换准备超时，保留文字 stream={session_id} turn={turn_context.turn_id}",
+                exc,
+            )
+            return None
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            self._record_error(
+                f"语音替换准备失败，保留文字 stream={session_id} turn={turn_context.turn_id}",
+                exc,
+            )
+            return None
+        if plan is None:
+            return None
+
+        try:
+            stored = await self._store_replacement_plan(plan)
+        except asyncio.CancelledError:
+            await self._record_artifact_outcome_after_cancellation(plan.artifact)
+            raise
+        except Exception as exc:
+            await self._record_artifact_outcome_reliably(plan.artifact, "skipped_stale")
+            self._record_error(f"登记语音替换计划失败，保留文字 plan={plan.id}", exc)
+            return None
+        if not stored:
+            return None
+        modified_kwargs = dict(kwargs)
+        modified_kwargs.update(
+            {
+                "response": normalized_response,
+                "session_id": session_id,
+                "reply_message_id": reply_message_id,
+                "reply_tool_args": dict(reply_tool_args or {}),
+                "skip_post_process": True,
+                "enable_splitter": False,
+                "enable_chinese_typo": False,
+            }
+        )
+        self.ctx.logger.info(
+            "整批回复语音已准备，等待发送前替换: stream=%s turn=%s plan=%s artifact=%s chars=%s",
+            session_id,
+            turn_context.turn_id,
+            plan.id,
+            plan.artifact.id,
+            len(plan.reply_text),
+        )
+        return {"action": "continue", "modified_kwargs": modified_kwargs}
+
+    @HookHandler(
+        "send_service.after_build_message",
+        name="gpt_sovits_voice_replace_batch",
+        description="在智能分段前把已准备的完整文字批次原位替换为一条 QQ 语音",
+        mode=HookMode.BLOCKING,
+        order=HookOrder.EARLY,
+        timeout_ms=10000,
+        error_policy=ErrorPolicy.SKIP,
+    )
+    async def handle_after_build_message(
+        self,
+        message: Optional[Dict[str, Any]] = None,
+        stream_id: str = "",
+        processed_plain_text: str = "",
+        **kwargs: Any,
+    ) -> Optional[Dict[str, Any]]:
+        """精确消费 READY 计划；非纯文本消息或匹配失败时保持原消息。"""
+
+        if self._closing or self._config_reload_pending or not self.config.plugin.enabled:
+            return None
+        if not isinstance(message, dict):
+            return None
+        if str(message.get("processed_plain_text") or "") == _CONTROL_TEXT_MARKER:
+            return None
+        if not self._platform_enabled(str(message.get("platform") or "")):
+            return None
+        if not self._message_is_replaceable_text(message):
+            return None
+
+        normalized_stream_id = str(stream_id or message.get("session_id") or "").strip()
+        outbound_text = extract_text_segments(message)
+        replacement = await self._claim_track_and_build_replacement(
+            message,
+            normalized_stream_id,
+            str(message.get("reply_to") or "").strip(),
+            outbound_text,
+            set_reply=bool(kwargs.get("set_reply")),
+        )
+        if replacement is None:
+            return None
+        plan, updated_message = replacement
+
+        modified_kwargs = dict(kwargs)
+        modified_kwargs.update(
+            {
+                "message": updated_message,
+                "stream_id": normalized_stream_id,
+                "processed_plain_text": plan.reply_text,
+                "set_reply": False,
+            }
+        )
+        self.ctx.logger.info(
+            "已用一条 QQ 语音替换整批文字: stream=%s turn=%s plan=%s artifact=%s",
+            normalized_stream_id,
+            plan.job.turn_id,
+            plan.id,
+            plan.artifact.id,
+        )
+        return {"action": "continue", "modified_kwargs": modified_kwargs}
 
     @HookHandler(
         "send_service.after_send",
         name="gpt_sovits_voice_after_send",
-        description="成功发送 QQ 文本后快速入队，由后台合成并补发 QQ 语音",
+        description="记录原位语音替换的 QQ 投递终态，不再补发第二条语音",
         mode=HookMode.BLOCKING,
         order=HookOrder.LATE,
-        timeout_ms=1000,
+        timeout_ms=10000,
         error_policy=ErrorPolicy.SKIP,
     )
     async def handle_after_send(
         self,
         message: Optional[Dict[str, Any]] = None,
         sent: bool = False,
-        typing: bool = False,
-        reply_message_id: str = "",
         **kwargs: Any,
     ) -> None:
-        """阻塞回调只做同步过滤和无等待入队，以保证 Replyer 分段顺序且不拖慢发送。"""
+        """只完成 artifact 的 sent/failed 提交；普通文字永远不会在这里触发 TTS。"""
 
         del kwargs
-        if self._closing or self._config_reload_pending or not sent or not self.config.plugin.enabled:
+        if not isinstance(message, dict):
             return None
-        if self.config.policy.mode == "never" or not isinstance(message, dict):
+        artifact_id = self._replacement_artifact_id(message)
+        if not artifact_id:
             return None
-        if str(message.get("processed_plain_text") or "") == _CONTROL_TEXT_MARKER:
-            return None
-
-        platform = str(message.get("platform") or "").strip().lower()
-        if not self._platform_enabled(platform):
-            return None
-
-        stream_id = str(message.get("session_id") or "").strip()
-        if not stream_id:
-            return None
-        if message_has_voice_component(message):
-            return None
-
-        text = extract_text_segments(message)
-        if not text:
-            return None
-        text_length = len(text)
-        if text_length < self.config.delivery.min_text_length:
-            return None
-        if text_length > self.config.delivery.max_text_length:
-            self.ctx.logger.warning(
-                "跳过过长的自动 TTS 文本: chars=%s max=%s stream=%s",
-                text_length,
-                self.config.delivery.max_text_length,
-                stream_id,
-            )
-            return None
-
-        message_id = str(message.get("message_id") or "").strip()
-        correlator = self._turn_correlator
-        turn_context = (
-            correlator.accept_sent(stream_id, reply_message_id, typing, message_id=message_id)
-            if correlator is not None
-            else None
-        )
-        if turn_context is None:
-            return None
-
-        dedupe_key = f"{platform}\0{stream_id}\0{message_id}" if message_id else ""
-        if dedupe_key and dedupe_key in self._dedupe:
-            return None
-
-        job = VoiceJob(
-            stream_id=stream_id,
-            text=text,
-            message_id=message_id,
-            source="replyer",
-            config_epoch=self._active_config_epoch,
-            turn_id=turn_context.turn_id,
-            user_text=turn_context.user_text,
-            decision_text=turn_context.reply_text,
-            chat_type=turn_context.chat_type,
-            is_mentioned=turn_context.is_mentioned,
-        )
-        if not self._enqueue_job(job):
-            return None
-        if dedupe_key:
-            self._remember_dedupe_key(dedupe_key)
+        await self._commit_inflight_receipt(artifact_id, sent)
         return None
 
     @Command(
@@ -359,6 +479,9 @@ class GPTSoVITSVoicePlugin(MaiBotPlugin):
                 artifact_snapshot = await asyncio.to_thread(artifact_store.snapshot)
             except Exception as exc:
                 self._record_error("读取语音产物状态失败", exc)
+        async with self._replacement_state_guard:
+            ready_count = len(self._replacement_plans)
+            inflight_count = len(self._inflight_artifacts)
         bundle = self._bundle
         model_name = bundle.model.sovits_path.name if bundle is not None else "未加载"
         lines = [
@@ -391,6 +514,7 @@ class GPTSoVITSVoicePlugin(MaiBotPlugin):
                 else f"- 配置代次：{self._active_config_epoch}（已生效）"
             ),
             f"- 传输：{self.config.delivery.transport}",
+            f"- 整批替换：READY {ready_count} / 投递中 {inflight_count}",
             f"- 队列：{queue_size}/{self.config.delivery.queue_capacity}",
         ]
         if artifact_snapshot is not None:
@@ -621,6 +745,8 @@ class GPTSoVITSVoicePlugin(MaiBotPlugin):
     async def _maintain_artifacts_once(self) -> None:
         """只用已应用到 Store 的最新代次维护；模型重建失败不暂停清理。"""
 
+        await self._prune_replacement_plans()
+        await self._prune_inflight_artifacts()
         async with self._artifact_config_guard:
             if self._artifact_applied_epoch != self._config_epoch:
                 return
@@ -781,6 +907,413 @@ class GPTSoVITSVoicePlugin(MaiBotPlugin):
             bundle.manifest_path,
         )
 
+    async def _prepare_voice_replacement(
+        self,
+        job: VoiceJob,
+        reply_message_id: str,
+        plan_id: str,
+    ) -> Optional[VoiceReplacementPlan]:
+        """完成整批媒介决策与 WAV 暂存，但不在这里产生任何 QQ 副作用。"""
+
+        decision = await self._decision_for_job(job)
+        if not decision.speak:
+            self.ctx.logger.debug(
+                "整批回复保持文字: stream=%s turn=%s reason=%s",
+                job.stream_id,
+                job.turn_id,
+                decision.reason,
+            )
+            return None
+        staged = await self._synthesize_and_stage(job, decision)
+        if staged is None:
+            return None
+        artifact, audio_bytes = staged
+        return VoiceReplacementPlan(
+            id=plan_id,
+            reply_message_id=reply_message_id.strip(),
+            reply_text=job.text,
+            job=job,
+            decision=decision,
+            artifact=artifact,
+            audio_bytes=audio_bytes,
+            created_at=monotonic(),
+        )
+
+    async def _store_replacement_plan(self, plan: VoiceReplacementPlan) -> bool:
+        """按计划 ID 保存 READY；锁内只改状态，产物终态在锁外异步提交。"""
+
+        discarded: List[VoiceReplacementPlan] = []
+        accepted = False
+        async with self._replacement_state_guard:
+            discarded.extend(self._collect_stale_replacement_plans_locked(monotonic()))
+            if (
+                self._closing
+                or self._config_reload_pending
+                or not self.config.plugin.enabled
+                or plan.job.config_epoch != self._active_config_epoch
+            ):
+                discarded.append(plan)
+            else:
+                previous = self._replacement_plans.pop(plan.id, None)
+                if previous is not None:
+                    discarded.append(previous)
+                while len(self._replacement_plans) >= self.config.policy.context_capacity:
+                    _plan_id, evicted = self._replacement_plans.popitem(last=False)
+                    discarded.append(evicted)
+                self._replacement_plans[plan.id] = plan
+                self._replacement_plans.move_to_end(plan.id)
+                accepted = True
+        self._schedule_replacement_plan_outcomes(discarded, "skipped_stale")
+        return accepted
+
+    async def _claim_track_and_build_replacement(
+        self,
+        message: Dict[str, Any],
+        stream_id: str,
+        reply_message_id: str,
+        outbound_text: str,
+        *,
+        set_reply: bool,
+    ) -> Optional[Tuple[VoiceReplacementPlan, Dict[str, Any]]]:
+        """以最后一次 await 原子完成代次校验、精确 claim、inflight 登记与消息构造。"""
+
+        discarded: List[VoiceReplacementPlan] = []
+        finalize_ids: List[str] = []
+        replacement: Optional[Tuple[VoiceReplacementPlan, Dict[str, Any]]] = None
+        build_error: Optional[Exception] = None
+        ambiguous_matches = 0
+        async with self._replacement_state_guard:
+            if not (
+                self._closing
+                or self._config_reload_pending
+                or not self.config.plugin.enabled
+                or not stream_id
+                or not outbound_text
+            ):
+                now = monotonic()
+                discarded.extend(self._collect_stale_replacement_plans_locked(now))
+                finalize_ids.extend(self._mark_expired_inflight_locked(now))
+                matching_plans = [
+                    candidate
+                    for candidate in self._replacement_plans.values()
+                    if candidate.job.stream_id == stream_id
+                    and (not candidate.reply_message_id or candidate.reply_message_id == reply_message_id)
+                    and candidate.reply_text == outbound_text.strip()
+                    and candidate.job.config_epoch == self._active_config_epoch
+                ]
+                plan = matching_plans[0] if len(matching_plans) == 1 else None
+                if len(matching_plans) > 1:
+                    ambiguous_matches = len(matching_plans)
+                    for ambiguous_plan in matching_plans:
+                        self._replacement_plans.pop(ambiguous_plan.id, None)
+                        discarded.append(ambiguous_plan)
+                if plan is not None:
+                    self._replacement_plans.pop(plan.id, None)
+                    finalize_ids.extend(self._make_inflight_capacity_locked())
+                    inflight = InflightVoiceArtifact(plan.artifact, now)
+                    self._inflight_artifacts[plan.artifact.id] = inflight
+                    self._inflight_artifacts.move_to_end(plan.artifact.id)
+                    try:
+                        updated_message = self._build_voice_replacement_message(
+                            message,
+                            plan,
+                            set_reply=set_reply,
+                        )
+                    except Exception as exc:
+                        build_error = exc
+                        inflight.pending_outcome = (
+                            "skipped_stale",
+                            f"构造语音替换消息失败: {type(exc).__name__}: {exc}"[:300],
+                        )
+                        finalize_ids.append(plan.artifact.id)
+                    else:
+                        replacement = plan, updated_message
+        self._schedule_replacement_plan_outcomes(discarded, "skipped_stale")
+        self._schedule_inflight_outcomes(finalize_ids)
+        if ambiguous_matches:
+            self.ctx.logger.warning(
+                "检测到 %s 条无法区分的整批语音计划，已保留文字并终结歧义产物: stream=%s reply_to=%s",
+                ambiguous_matches,
+                stream_id,
+                reply_message_id,
+            )
+        if build_error is not None:
+            self._record_error("构造语音替换消息失败，保留文字", build_error)
+        return replacement
+
+    async def _prune_replacement_plans(self) -> None:
+        """清理过期 READY 计划，避免旧正文在后续消息中误命中。"""
+
+        async with self._replacement_state_guard:
+            if self._closing:
+                return
+            discarded = self._collect_stale_replacement_plans_locked(monotonic())
+        self._schedule_replacement_plan_outcomes(discarded, "skipped_stale")
+
+    async def _discard_all_replacement_plans(self, status: str) -> None:
+        """配置切换或卸载时终结所有尚未注入的 READY 产物。"""
+
+        async with self._replacement_state_guard:
+            for plan_id, plan in list(self._replacement_plans.items()):
+                try:
+                    await self._record_artifact_outcome_reliably(plan.artifact, status)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    self.ctx.logger.error(
+                        "清理待替换语音产物失败: artifact_id=%s status=%s error=%s",
+                        plan.artifact.id,
+                        status,
+                        exc,
+                    )
+                else:
+                    if self._replacement_plans.get(plan_id) is plan:
+                        self._replacement_plans.pop(plan_id, None)
+
+    async def _discard_inflight_artifacts(self) -> None:
+        """卸载时提交既定终态；尚无回执的产物明确记为 interrupted。"""
+
+        async with self._replacement_state_guard:
+            for artifact_id, inflight in list(self._inflight_artifacts.items()):
+                if inflight.pending_outcome is None:
+                    inflight.pending_outcome = ("interrupted", "插件卸载时投递结果未知")
+                status, error = inflight.pending_outcome
+                try:
+                    await self._record_artifact_outcome_reliably(inflight.artifact, status, error)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    self.ctx.logger.error(
+                        "清理投递中语音产物失败: artifact_id=%s status=%s error=%s",
+                        artifact_id,
+                        status,
+                        exc,
+                    )
+                else:
+                    if self._inflight_artifacts.get(artifact_id) is inflight:
+                        self._inflight_artifacts.pop(artifact_id, None)
+
+    async def _prune_inflight_artifacts(self) -> None:
+        """把长时间没有 after_send 的发送链可靠终结为 interrupted。"""
+
+        async with self._replacement_state_guard:
+            if self._closing:
+                return
+            finalize_ids = self._mark_expired_inflight_locked(monotonic())
+        self._schedule_inflight_outcomes(finalize_ids)
+
+    def _collect_stale_replacement_plans_locked(self, now: float) -> List[VoiceReplacementPlan]:
+        """在状态锁内移出过期或旧代次 READY 计划，不执行文件 IO。"""
+
+        ttl_seconds = self.config.policy.reply_window_seconds
+        stale_ids = [
+            plan_id
+            for plan_id, plan in self._replacement_plans.items()
+            if now - plan.created_at > ttl_seconds or plan.job.config_epoch != self._active_config_epoch
+        ]
+        return [self._replacement_plans.pop(plan_id) for plan_id in stale_ids]
+
+    def _schedule_replacement_plan_outcomes(
+        self,
+        plans: List[VoiceReplacementPlan],
+        status: str,
+    ) -> None:
+        """为锁内淘汰的 READY 产物建立强引用终态任务。"""
+
+        for plan in plans:
+            task = asyncio.create_task(
+                self._record_artifact_outcome_reliably(plan.artifact, status),
+                name=f"gpt-sovits-voice-ready-outcome-{plan.artifact.id}",
+            )
+            self._track_background_task(task, cancel_when_closing=False)
+
+    def _mark_expired_inflight_locked(self, now: float) -> List[str]:
+        """在状态锁内标记失联投递，并返回需要提交或重试的 artifact ID。"""
+
+        ttl_seconds = max(
+            self.config.policy.reply_window_seconds,
+            self.config.delivery.file_cleanup_delay_seconds,
+        )
+        finalize_ids: List[str] = []
+        for artifact_id, inflight in self._inflight_artifacts.items():
+            if inflight.pending_outcome is None and now - inflight.started_at > ttl_seconds:
+                inflight.pending_outcome = ("interrupted", "语音注入后未收到发送回执")
+            if inflight.pending_outcome is not None:
+                finalize_ids.append(artifact_id)
+        return finalize_ids
+
+    def _make_inflight_capacity_locked(self) -> List[str]:
+        """只限制仍等待回执的活动项；待落盘终态保留到提交成功。"""
+
+        finalize_ids: List[str] = []
+        active_count = sum(
+            inflight.pending_outcome is None for inflight in self._inflight_artifacts.values()
+        )
+        while active_count >= self.config.policy.context_capacity:
+            candidate = next(
+                (
+                    (artifact_id, inflight)
+                    for artifact_id, inflight in self._inflight_artifacts.items()
+                    if inflight.pending_outcome is None
+                ),
+                None,
+            )
+            if candidate is None:
+                break
+            artifact_id, inflight = candidate
+            inflight.pending_outcome = ("interrupted", "等待发送回执的产物超过容量上限")
+            finalize_ids.append(artifact_id)
+            active_count -= 1
+        return finalize_ids
+
+    def _schedule_inflight_outcomes(self, artifact_ids: List[str]) -> None:
+        """每个 artifact 最多保留一个终态提交任务；失败留待维护轮次重试。"""
+
+        for artifact_id in dict.fromkeys(artifact_ids):
+            current = self._inflight_outcome_tasks.get(artifact_id)
+            if current is not None and not current.done():
+                continue
+            task = asyncio.create_task(
+                self._commit_pending_inflight_outcome(artifact_id),
+                name=f"gpt-sovits-voice-inflight-outcome-{artifact_id}",
+            )
+            self._inflight_outcome_tasks[artifact_id] = task
+
+            def _clear(done_task: asyncio.Task[Any], *, expected_id: str = artifact_id) -> None:
+                if self._inflight_outcome_tasks.get(expected_id) is done_task:
+                    self._inflight_outcome_tasks.pop(expected_id, None)
+
+            task.add_done_callback(_clear)
+            self._track_background_task(task, cancel_when_closing=False)
+
+    async def _commit_pending_inflight_outcome(self, artifact_id: str) -> None:
+        """锁住状态直至终态落盘，成功后才释放 inflight lease。"""
+
+        async with self._replacement_state_guard:
+            inflight = self._inflight_artifacts.get(artifact_id)
+            if inflight is None or inflight.pending_outcome is None:
+                return
+            status, error = inflight.pending_outcome
+            await self._record_artifact_outcome_reliably(inflight.artifact, status, error)
+            if self._inflight_artifacts.get(artifact_id) is inflight:
+                self._inflight_artifacts.pop(artifact_id, None)
+
+    async def _commit_inflight_receipt(self, artifact_id: str, sent: bool) -> None:
+        """提交平台回执；若已有超时/构造终态，则优先完成既定终态。"""
+
+        async with self._replacement_state_guard:
+            inflight = self._inflight_artifacts.get(artifact_id)
+            if inflight is None:
+                self.ctx.logger.warning("语音替换投递回执未找到活动产物: artifact_id=%s", artifact_id)
+                return
+            if inflight.pending_outcome is None:
+                inflight.pending_outcome = (
+                    ("sent", "") if sent else ("failed", "Platform IO 返回语音投递失败")
+                )
+            status, error = inflight.pending_outcome
+            try:
+                await self._record_artifact_outcome_reliably(inflight.artifact, status, error)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                self._record_error(f"提交语音投递终态失败 artifact_id={artifact_id}", exc)
+                return
+            if self._inflight_artifacts.get(artifact_id) is inflight:
+                self._inflight_artifacts.pop(artifact_id, None)
+
+    @staticmethod
+    def _reply_uses_rich_attachments(reply_tool_args: Optional[Dict[str, Any]]) -> bool:
+        """富媒体回复保持原样，避免用语音静默丢掉图片、表情或 @。"""
+
+        if not isinstance(reply_tool_args, dict):
+            return False
+        return any(bool(reply_tool_args.get(key)) for key in ("attach_pic", "attach_emoji", "attach_at"))
+
+    @staticmethod
+    def _message_is_replaceable_text(message: Dict[str, Any]) -> bool:
+        """只替换纯文本及已有引用元数据，其他富媒体一律放行。"""
+
+        raw_message = message.get("raw_message")
+        if not isinstance(raw_message, list) or not raw_message:
+            return False
+        has_text = False
+        for component in raw_message:
+            if not isinstance(component, dict):
+                return False
+            component_type = str(component.get("type") or "").strip().lower()
+            if component_type == "text":
+                has_text = True
+                continue
+            if component_type != "reply":
+                return False
+        return has_text
+
+    def _build_voice_replacement_message(
+        self,
+        message: Dict[str, Any],
+        plan: VoiceReplacementPlan,
+        *,
+        set_reply: bool,
+    ) -> Dict[str, Any]:
+        """复制 SessionMessage 载荷并把所有正文原子替换成单个语音组件。"""
+
+        raw_message = message.get("raw_message")
+        if not isinstance(raw_message, list):
+            raise ValueError("出站消息 raw_message 不是列表")
+        preserved_reply_components = [
+            dict(component)
+            for component in raw_message
+            if isinstance(component, dict) and str(component.get("type") or "").strip().lower() == "reply"
+        ]
+        reply_to = str(message.get("reply_to") or "").strip()
+        if set_reply and reply_to and not preserved_reply_components:
+            preserved_reply_components.append(
+                {
+                    "type": "reply",
+                    "data": {"target_message_id": reply_to},
+                }
+            )
+        if not plan.audio_bytes:
+            raise ValueError("Base64 语音替换缺少 WAV 数据")
+        voice_component = {
+            "type": "voice",
+            "data": plan.reply_text,
+            "hash": plan.artifact.hash,
+            "binary_data_base64": base64.b64encode(plan.audio_bytes).decode("ascii"),
+        }
+
+        updated_message = dict(message)
+        updated_message["raw_message"] = [*preserved_reply_components, voice_component]
+        updated_message["processed_plain_text"] = plan.reply_text
+        message_info = updated_message.get("message_info")
+        if not isinstance(message_info, dict):
+            raise ValueError("出站消息 message_info 不是字典")
+        updated_message_info = dict(message_info)
+        additional_config = updated_message_info.get("additional_config")
+        updated_additional_config = dict(additional_config) if isinstance(additional_config, dict) else {}
+        updated_additional_config.update(
+            {
+                _REPLACEMENT_PLAN_KEY: plan.id,
+                _REPLACEMENT_TURN_KEY: plan.job.turn_id,
+                _REPLACEMENT_ARTIFACT_KEY: plan.artifact.id,
+            }
+        )
+        updated_message_info["additional_config"] = updated_additional_config
+        updated_message["message_info"] = updated_message_info
+        return updated_message
+
+    @staticmethod
+    def _replacement_artifact_id(message: Dict[str, Any]) -> str:
+        """从稳定的 additional_config 读取 artifact ID，不依赖平台改写 message_id。"""
+
+        message_info = message.get("message_info")
+        if not isinstance(message_info, dict):
+            return ""
+        additional_config = message_info.get("additional_config")
+        if not isinstance(additional_config, dict):
+            return ""
+        return str(additional_config.get(_REPLACEMENT_ARTIFACT_KEY) or "").strip()
+
     def _enqueue_job(self, job: VoiceJob) -> bool:
         """无等待地入队；满载时保留原文本并明确记录丢弃。"""
 
@@ -904,11 +1437,49 @@ class GPTSoVITSVoicePlugin(MaiBotPlugin):
         return decision
 
     async def _synthesize_and_send(self, job: VoiceJob, decision: VoiceDecision) -> None:
-        """完成一次推理，先暂存最终 WAV，再按配置投递并记录结果。"""
+        """管理员测试路径：完成推理和暂存后直接发送一条独立语音。"""
+
+        staged = await self._synthesize_and_stage(job, decision)
+        if staged is None:
+            return
+        artifact, audio_bytes = staged
+        transport = self.config.delivery.transport
+        try:
+            if transport == "voiceurl":
+                sent = await self._send_voiceurl(artifact, job)
+            else:
+                sent = await self.ctx.call_capability(
+                    "send.custom",
+                    message_type="voice",
+                    content=base64.b64encode(audio_bytes).decode("ascii"),
+                    stream_id=job.stream_id,
+                    processed_plain_text="[语音]",
+                    storage_message=False,
+                )
+        except asyncio.CancelledError:
+            await self._record_artifact_outcome_after_cancellation(artifact)
+            raise
+        except Exception as exc:
+            await self._record_artifact_failure_without_masking(artifact, exc)
+            raise
+        if not sent:
+            failure = GPTSoVITSError(f"QQ 语音发送失败: stream={job.stream_id} source={job.source}")
+            await self._record_artifact_outcome_reliably(artifact, "failed", str(failure))
+            if self._job_is_current(job):
+                raise failure
+            return
+        await self._record_artifact_outcome_reliably(artifact, "sent")
+
+    async def _synthesize_and_stage(
+        self,
+        job: VoiceJob,
+        decision: VoiceDecision,
+    ) -> Optional[Tuple[VoiceArtifact, bytes]]:
+        """完成一次推理并暂存最终 WAV，不执行任何 QQ 发送。"""
 
         if not self._job_is_current(job):
-            return
-        transport = self.config.delivery.transport
+            return None
+        transport = "base64" if job.source == "replyer_replacement" else self.config.delivery.transport
         sox_enabled = self.config.postprocess.sox.enabled
         guard = self._require_service_guard()
         async with guard:
@@ -952,32 +1523,8 @@ class GPTSoVITSVoicePlugin(MaiBotPlugin):
                 job.stream_id,
                 job.message_id,
             )
-            return
-        try:
-            if transport == "voiceurl":
-                sent = await self._send_voiceurl(artifact, job)
-            else:
-                sent = await self.ctx.call_capability(
-                    "send.custom",
-                    message_type="voice",
-                    content=base64.b64encode(audio_bytes).decode("ascii"),
-                    stream_id=job.stream_id,
-                    processed_plain_text="[语音]",
-                    storage_message=False,
-                )
-        except asyncio.CancelledError:
-            await self._record_artifact_outcome_after_cancellation(artifact)
-            raise
-        except Exception as exc:
-            await self._record_artifact_failure_without_masking(artifact, exc)
-            raise
-        if not sent:
-            failure = GPTSoVITSError(f"QQ 语音发送失败: stream={job.stream_id} source={job.source}")
-            await self._record_artifact_outcome_reliably(artifact, "failed", str(failure))
-            if self._job_is_current(job):
-                raise failure
-            return
-        await self._record_artifact_outcome_reliably(artifact, "sent")
+            return None
+        return artifact, audio_bytes
 
     async def _stage_voice_artifact(
         self,
@@ -1127,14 +1674,6 @@ class GPTSoVITSVoicePlugin(MaiBotPlugin):
         allowed_platforms = {item.strip().lower() for item in self.config.delivery.platforms if item.strip()}
         return normalized_platform in allowed_platforms
 
-    def _remember_dedupe_key(self, key: str) -> None:
-        """以固定容量记录已入队消息 ID。"""
-
-        self._dedupe[key] = None
-        self._dedupe.move_to_end(key)
-        while len(self._dedupe) > self.config.delivery.dedupe_capacity:
-            self._dedupe.popitem(last=False)
-
     def _require_service_guard(self) -> asyncio.Lock:
         """返回已初始化的服务锁。"""
 
@@ -1149,10 +1688,15 @@ class GPTSoVITSVoicePlugin(MaiBotPlugin):
             raise RuntimeError("语音产物仓尚未初始化")
         return self._artifact_store
 
-    def _track_background_task(self, task: asyncio.Task[Any]) -> None:
+    def _track_background_task(
+        self,
+        task: asyncio.Task[Any],
+        *,
+        cancel_when_closing: bool = True,
+    ) -> None:
         """持有后台 Task 强引用并消费未处理异常。"""
 
-        if self._closing:
+        if self._closing and cancel_when_closing:
             task.cancel()
             return
         self._background_tasks.add(task)

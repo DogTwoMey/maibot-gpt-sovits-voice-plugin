@@ -1,6 +1,6 @@
 [plugin]
 enabled = true
-config_version = "1.2.0"
+config_version = "1.3.0"
 
 [provider]
 manage_process = true
@@ -24,9 +24,9 @@ manifest_path = "D:/MaiBot2/runtime/gpt_sovits_voice/bundles/dracaene-v5-e6-s4/v
 verify_hashes = true
 
 [policy]
-mode = "appropriate"
+mode = "requested"
 frequency_probability = 0.25
-expectation = "语音应像自然聊天中的偶发表达：在问候、安慰、祝贺、亲密交流、角色扮演或情绪明显时使用；普通事实说明、长列表、代码、链接和例行回执保持文字。"
+expectation = "只有声音本身承载了文字无法替代的信息时才使用语音，例如明确的朗读、耳语、发音示范或声音表演；普通问候、安慰、祝贺、亲密交流、情绪表达、事实说明、列表、代码和链接保持文字。"
 decision_model = "utils"
 decision_temperature = 0.0
 decision_max_tokens = 180
@@ -95,11 +95,13 @@ profile_override = "auto"
 
 [delivery]
 platforms = ["qq"]
+# 仅控制 /voice_test 等直接投递；自然回复替换固定使用保留历史正文的 Base64 VoiceComponent。
 transport = "voiceurl"
 min_text_length = 1
 max_text_length = 500
 queue_capacity = 8
 dedupe_capacity = 512
+replacement_prepare_timeout_seconds = 60.0
 max_audio_bytes = 10000000
 file_cleanup_delay_seconds = 180.0
 
