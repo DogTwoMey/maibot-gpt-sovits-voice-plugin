@@ -19,7 +19,7 @@
   -> send_service.after_send：只记录该 WAV 的 sent / failed 终态；失联投递记为 interrupted
 ```
 
-Planner 正文属于内部推理，不会直接发给用户，因此插件不会朗读或泄露 Planner 思考。策略和 TTS 都以完整 Replyer 回复为单位执行一次；语音命中后不会再产生该批次的首段或后续文字，QQ 客户端自身显示的语音转写不属于机器人补发。引用回复不会把被引用正文读出来。群聊上下文按 Replyer 实际回复的入站 `message_id` 精确关联，不会把同群另一位用户刚发的“要/不要语音”套到当前回复。
+Planner 正文属于内部推理，不会直接发给用户，因此插件不会朗读或泄露 Planner 思考。策略和 TTS 都以完整 Replyer 回复为单位执行一次；语音命中后不会再产生该批次的首段或后续文字，QQ 客户端自身显示的语音转写不属于机器人补发。QQ 语音不能作为引用回复，因此语音替换会移除引用组件，但完整回复正文仍保留在内部历史中。群聊上下文按 Replyer 实际回复的入站 `message_id` 精确关联，不会把同群另一位用户刚发的“要/不要语音”套到当前回复。
 
 ## 自然语音频率
 
@@ -205,7 +205,7 @@ $python = Join-Path $pipeline '.venv\Scripts\python.exe'
 
 ## QQ 传输与失败语义
 
-自然回复替换固定使用标准 Base64 `VoiceComponent`：组件的 `content` 保存完整回复供 Maisaka 历史和后续对话使用，NapCat Adapter 有音频负载时只会编码一条 `record(base64://...)`，不会把正文再发成 QQ 文字。`max_audio_bytes` 默认 10 MB，为 16 MB 插件 RPC 帧保留编码余量。
+自然回复替换固定使用标准 Base64 `VoiceComponent`：组件的 `content` 保存完整回复供 Maisaka 历史和后续对话使用，出站组件严格只有语音，不携带 `reply`。NapCat Adapter 有音频负载时只会编码一条 `record(base64://...)`，不会把正文再发成 QQ 文字。`max_audio_bytes` 默认 10 MB，为 16 MB 插件 RPC 帧保留编码余量。
 
 `delivery.transport` 只控制管理员 `/voice_test` 等直接投递：同机 NapCat 可使用 `voiceurl`，Adapter 收到 `file:///.../voice_artifacts/<artifact_id>.wav` 后交给 NapCat 转为 QQ Silk；跨主机或文件 ACL 不共享时使用 `base64`。无论哪种路径，最终 WAV 与发送结果都会在插件侧短期暂存。
 

@@ -341,11 +341,13 @@ async def test_requested_reply_is_prepared_once_and_atomically_replaced_with_sta
 
 
 @pytest.mark.asyncio
-async def test_voice_replacement_preserves_quote_and_original_history_text(
+@pytest.mark.parametrize("preexisting_reply", [False, True])
+async def test_voice_replacement_drops_quote_and_preserves_original_history_text(
     plugin_module: Any,
     tmp_path: Path,
+    preexisting_reply: bool,
 ) -> None:
-    """引用由插件先写入组件，宿主不再重算 processed_plain_text 而污染回复正文。"""
+    """QQ 语音不能携带引用组件，但内部历史仍保留完整回复正文。"""
 
     plugin = _prepare_plugin(plugin_module, tmp_path)
     plugin.config.policy.mode = "requested"
@@ -355,7 +357,10 @@ async def test_voice_replacement_preserves_quote_and_original_history_text(
     plugin._service = FakeService(b"RIFF" + b"\x27" * 64)
     reply_text = "这段完整回复会保留在内部历史。"
     await _prepare_replyer_turn(plugin, "请用语音回复", reply_text)
-    outbound = _outbound_text_message(reply_text)
+    components = [{"type": "text", "data": reply_text}]
+    if preexisting_reply:
+        components.insert(0, {"type": "reply", "data": {"target_message_id": "incoming-1"}})
+    outbound = _outbound_text_message(reply_text, components)
 
     build_result = await plugin.handle_after_build_message(
         message=outbound,
@@ -369,11 +374,8 @@ async def test_voice_replacement_preserves_quote_and_original_history_text(
 
     assert modified_kwargs["set_reply"] is False
     assert replaced["processed_plain_text"] == reply_text
-    assert replaced["raw_message"][0] == {
-        "type": "reply",
-        "data": {"target_message_id": "incoming-1"},
-    }
-    voice_component = replaced["raw_message"][1]
+    assert len(replaced["raw_message"]) == 1
+    voice_component = replaced["raw_message"][0]
     assert voice_component["type"] == "voice"
     assert voice_component["data"] == reply_text
     assert base64.b64decode(voice_component["binary_data_base64"]) == b"RIFF" + b"\x27" * 64

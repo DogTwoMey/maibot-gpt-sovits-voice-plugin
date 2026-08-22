@@ -404,7 +404,6 @@ class GPTSoVITSVoicePlugin(MaiBotPlugin):
             normalized_stream_id,
             str(message.get("reply_to") or "").strip(),
             outbound_text,
-            set_reply=bool(kwargs.get("set_reply")),
         )
         if replacement is None:
             return None
@@ -972,8 +971,6 @@ class GPTSoVITSVoicePlugin(MaiBotPlugin):
         stream_id: str,
         reply_message_id: str,
         outbound_text: str,
-        *,
-        set_reply: bool,
     ) -> Optional[Tuple[VoiceReplacementPlan, Dict[str, Any]]]:
         """以最后一次 await 原子完成代次校验、精确 claim、inflight 登记与消息构造。"""
 
@@ -1014,11 +1011,7 @@ class GPTSoVITSVoicePlugin(MaiBotPlugin):
                     self._inflight_artifacts[plan.artifact.id] = inflight
                     self._inflight_artifacts.move_to_end(plan.artifact.id)
                     try:
-                        updated_message = self._build_voice_replacement_message(
-                            message,
-                            plan,
-                            set_reply=set_reply,
-                        )
+                        updated_message = self._build_voice_replacement_message(message, plan)
                     except Exception as exc:
                         build_error = exc
                         inflight.pending_outcome = (
@@ -1252,27 +1245,12 @@ class GPTSoVITSVoicePlugin(MaiBotPlugin):
         self,
         message: Dict[str, Any],
         plan: VoiceReplacementPlan,
-        *,
-        set_reply: bool,
     ) -> Dict[str, Any]:
-        """复制 SessionMessage 载荷并把所有正文原子替换成单个语音组件。"""
+        """复制 SessionMessage 载荷并严格替换成单个无引用语音组件。"""
 
         raw_message = message.get("raw_message")
         if not isinstance(raw_message, list):
             raise ValueError("出站消息 raw_message 不是列表")
-        preserved_reply_components = [
-            dict(component)
-            for component in raw_message
-            if isinstance(component, dict) and str(component.get("type") or "").strip().lower() == "reply"
-        ]
-        reply_to = str(message.get("reply_to") or "").strip()
-        if set_reply and reply_to and not preserved_reply_components:
-            preserved_reply_components.append(
-                {
-                    "type": "reply",
-                    "data": {"target_message_id": reply_to},
-                }
-            )
         if not plan.audio_bytes:
             raise ValueError("Base64 语音替换缺少 WAV 数据")
         voice_component = {
@@ -1283,7 +1261,7 @@ class GPTSoVITSVoicePlugin(MaiBotPlugin):
         }
 
         updated_message = dict(message)
-        updated_message["raw_message"] = [*preserved_reply_components, voice_component]
+        updated_message["raw_message"] = [voice_component]
         updated_message["processed_plain_text"] = plan.reply_text
         message_info = updated_message.get("message_info")
         if not isinstance(message_info, dict):
