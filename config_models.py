@@ -1,8 +1,12 @@
 """GPT-SoVITS QQ 语音插件配置模型。"""
 
-from typing import Dict, List, Literal
+from typing import Any, Dict, List, Literal
 
 from maibot_sdk import Field, PluginConfigBase
+from pydantic import field_validator, model_validator
+
+
+CUSTOM_VOICE_MODEL = "自定义语音包"
 
 
 class PluginSectionConfig(PluginConfigBase):
@@ -13,7 +17,7 @@ class PluginSectionConfig(PluginConfigBase):
     __ui_order__ = 0
 
     enabled: bool = Field(default=True, description="是否启用 GPT-SoVITS QQ 语音插件")
-    config_version: str = Field(default="1.3.1", description="配置版本")
+    config_version: str = Field(default="1.3.3", description="配置版本")
 
 
 class ProviderConfig(PluginConfigBase):
@@ -52,6 +56,15 @@ class ProviderConfig(PluginConfigBase):
     health_timeout_seconds: float = Field(default=2.0, ge=0.2, le=30.0, description="API 健康探测超时秒数")
 
 
+class VoiceModelCandidate(PluginConfigBase):
+    name: str = Field(default="", description="模型名称", json_schema_extra={"label": "模型名称"})
+    manifest_path: str = Field(
+        default="",
+        description="训练语音包的 voice-bundle.json 路径",
+        json_schema_extra={"label": "语音包路径", "placeholder": "D:/.../voice-bundle.json"},
+    )
+
+
 class VoiceBundleConfig(PluginConfigBase):
     """训练管线产出的语音包配置。"""
 
@@ -59,14 +72,53 @@ class VoiceBundleConfig(PluginConfigBase):
     __ui_icon__ = "package-check"
     __ui_order__ = 2
 
+    selected_model: str = Field(
+        default=CUSTOM_VOICE_MODEL,
+        description="选择本实例的已训练模型；自定义语音包使用下方清单路径",
+        json_schema_extra={"label": "当前模型"},
+    )
+    candidates: List[VoiceModelCandidate] = Field(
+        default_factory=list,
+        description="可添加、编辑或删除候选模型；保存后重新打开配置页以更新模型下拉选项",
+        json_schema_extra={"label": "候选模型"},
+    )
     manifest_path: str = Field(
-        default=("D:/MaiBot2/runtime/gpt_sovits_voice/bundles/dracaene-v5-e6-s4/voice-bundle.json"),
-        description="语音包清单路径；推荐训练管线 strict v2，相对配置路径从插件目录解析",
+        default=(
+            "D:/voice-dataset-pipeline/workspaces/dracaene_sunbringer/bundles/dracaene-v5-e6-s4/voice-bundle.json"
+        ),
+        description="选择自定义语音包时使用；推荐训练管线 strict v2，相对配置路径从插件目录解析",
+        json_schema_extra={"label": "自定义语音包路径"},
     )
     verify_hashes: bool = Field(
         default=True,
         description="启动前校验权重和全部参考音频的 SHA-256；strict v2 始终强制校验",
     )
+
+    @field_validator("candidates", mode="before")
+    @classmethod
+    def normalize_candidates(cls, value: Any) -> Any:
+        if isinstance(value, dict):
+            return [{"name": name, "manifest_path": path} for name, path in value.items()]
+        return value
+
+    @model_validator(mode="after")
+    def validate_selection(self) -> "VoiceBundleConfig":
+        names = set()
+        for candidate in self.candidates:
+            name = candidate.name
+            if not name.strip() or not candidate.manifest_path.strip() or name == CUSTOM_VOICE_MODEL:
+                raise ValueError("候选模型名称和清单路径不能为空，名称不能为自定义语音包")
+            if name in names:
+                raise ValueError(f"候选模型名称重复：{name}")
+            names.add(name)
+        if self.selected_model != CUSTOM_VOICE_MODEL and self.selected_model not in names:
+            raise ValueError(f"未登记的候选模型：{self.selected_model}")
+        return self
+
+    def resolve_manifest_path(self) -> str:
+        if self.selected_model == CUSTOM_VOICE_MODEL:
+            return self.manifest_path
+        return next(candidate.manifest_path for candidate in self.candidates if candidate.name == self.selected_model)
 
 
 class VoicePolicyConfig(PluginConfigBase):
@@ -98,7 +150,11 @@ class VoicePolicyConfig(PluginConfigBase):
     )
     decision_model: str = Field(default="utils", description="MaiBot 模型任务名，用于情景与情绪分类")
     decision_temperature: float = Field(default=0.0, ge=0.0, le=2.0, description="决策模型温度")
-    decision_max_tokens: int = Field(default=180, ge=32, le=1000, description="决策模型最大输出 token")
+    decision_max_tokens: int = Field(
+        default=180, ge=32, le=1000,
+        description="基础决策 token 预算；自动情绪按回复长度扩展片段标注预算，最多 1000 token",
+    )
+
     decision_timeout_seconds: float = Field(default=20.0, ge=1.0, le=120.0, description="单次决策超时秒数")
     minimum_voice_confidence: float = Field(
         default=0.65,
@@ -232,7 +288,7 @@ class InferenceConfig(PluginConfigBase):
     batch_size: int = Field(default=1, ge=1, le=20, description="推理批大小")
     batch_threshold: float = Field(default=0.75, ge=0.0, le=1.0, description="批处理切分阈值")
     split_bucket: bool = Field(default=False, description="是否启用分桶推理")
-    speed_factor: float = Field(default=1.04, ge=0.5, le=2.0, description="语速倍率")
+    speed_factor: float = Field(default=1.0, ge=0.5, le=2.0, description="语速倍率")
     fragment_interval: float = Field(default=0.3, ge=0.0, le=2.0, description="音频片段间隔秒数")
     seed: int = Field(default=2333, ge=-1, description="随机种子；-1 表示随机")
     parallel_infer: bool = Field(default=True, description="是否启用并行推理")

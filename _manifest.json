@@ -1,8 +1,8 @@
 {
   "manifest_version": 2,
-  "version": "1.3.1",
+  "version": "2.0.0",
   "name": "GPT-SoVITS QQ 语音",
-  "description": "按用户请求、声音必要情景或可调概率，在发送前用本地 GPT-SoVITS QQ 语音替代整批 Replyer 文字，支持情绪场景、SoX 母带和短期产物追踪。",
+  "description": "通过原生 ReplyExtension 与回合代次防过期机制合成角色多情感语音（支持 GPT-SoVITS v2ProPlus/v4、IndexTTS2、CosyVoice 3.0 及 SoX 150ms Silk 防截尾母带）。",
   "author": {
     "name": "MeyLin",
     "url": "https://github.com/DogTwoMey"

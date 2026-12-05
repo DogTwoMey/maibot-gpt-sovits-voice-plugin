@@ -1,12 +1,12 @@
 [project]
 name = "maibot-gpt-sovits-voice-plugin"
-version = "1.3.1"
-description = "为 MaiBot Replyer 完整回复选择文字或本地 GPT-SoVITS QQ 语音"
+version = "2.0.0"
+description = "MaiBot 多模态角色语音扩展（支持 GPT-SoVITS v2ProPlus/v4、IndexTTS2、CosyVoice 3.0 与 SoX Silk 防截尾母带）"
 readme = "README.md"
 requires-python = ">=3.12"
 license = "MIT"
 authors = [
-  { name = "MeyLin" },
+  { name = "DogTwoMey" },
 ]
 dependencies = [
   "aiohttp>=3.12,<4",
@@ -32,4 +32,3 @@ target-version = "py312"
 
 [tool.ruff.lint]
 select = ["E", "F", "B", "ASYNC"]
-ignore = ["ASYNC240"]

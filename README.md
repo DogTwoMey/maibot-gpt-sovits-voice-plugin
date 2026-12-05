@@ -1,6 +1,6 @@
 # GPT-SoVITS QQ 语音插件
 
-让 MaiBot 在每个完整 Replyer 回复中先选择“文字”或“语音”，而不是发完一批文字后再补一条聚合语音。用户明确要求语音、朗读、唱歌或声音表演时可以直接发声；可选概率模式命中时，也用一条 QQ 语音替代整批文字。日常使用不需要命令，也不修改 MaiBot、NapCatQQ 或 Adapter 主程序。
+让 MaiBot 在每个完整 Replyer 回复中先选择“文字”或“语音”。用户明确要求语音、朗读、唱歌或声音表演时可以直接发声；可选概率模式命中时，也用按句依次发送的 QQ 语音替代整批文字。日常使用不需要命令，通过语音插件与 QQ 适配器的有序动作链路投递。
 
 ## 实际链路
 
@@ -14,12 +14,12 @@
   -> 可选固定 allowlist SoX 场景母带
   -> 原子暂存最终 WAV + JSON sidecar + 有界 JSONL 生命周期日志
   -> 准备成功：关闭本批次文字切分；失败/超时：原完整文字继续发送
-  -> send_service.after_build_message EARLY：在智能分段前原位替换为一条语音
+  -> send_service.after_build_message EARLY：在智能分段前原位替换为有序语音组件
   -> NapCat Adapter -> OneBot record -> QQ 语音
-  -> send_service.after_send：只记录该 WAV 的 sent / failed 终态；失联投递记为 interrupted
+  -> send_service.after_send：记录各 WAV 的投递终态；失联投递记为 interrupted
 ```
 
-Planner 正文属于内部推理，不会直接发给用户，因此插件不会朗读或泄露 Planner 思考。策略和 TTS 都以完整 Replyer 回复为单位执行一次；语音命中后不会再产生该批次的首段或后续文字，QQ 客户端自身显示的语音转写不属于机器人补发。QQ 语音不能作为引用回复，因此语音替换会移除引用组件，但完整回复正文仍保留在内部历史中。群聊上下文按 Replyer 实际回复的入站 `message_id` 精确关联，不会把同群另一位用户刚发的“要/不要语音”套到当前回复。
+Planner 正文属于内部推理，不会直接发给用户，因此插件不会朗读或泄露 Planner 思考。媒介策略以完整 Replyer 回复为单位执行一次；TTS 按完整句子分别执行，每句保持一种情绪；语音命中后不会再产生该批次的首段或后续文字，QQ 客户端自身显示的语音转写不属于机器人补发。QQ 语音不能作为引用回复，因此语音替换会移除引用组件，但完整回复正文仍保留在内部历史中。群聊上下文按 Replyer 实际回复的入站 `message_id` 精确关联，不会把同群另一位用户刚发的“要/不要语音”套到当前回复。
 
 ## 自然语音频率
 
@@ -42,7 +42,17 @@ Planner 正文属于内部推理，不会直接发给用户，因此插件不会
 - `minimum_voice_confidence`：低于该置信度时保留纯文字；
 - `context_ttl_seconds`、`reply_window_seconds`：用户消息、完整回复和发送前替换计划的关联窗口。
 
-`delivery.replacement_prepare_timeout_seconds` 控制媒介决策、TTS、SoX 与暂存的总等待时间。任一步失败或超时都不会改写发送消息，原完整文字批次会自然继续；含图片、表情或 @ 的富媒体回复也固定保持原样。
+`delivery.replacement_prepare_timeout_seconds` 控制媒介决策、TTS、SoX 与暂存的总等待时间。任一步失败或超时都不会改写发送消息，原完整文字批次会自然继续。附加表情跟随整批媒介选择：语音命中且准备成功时，文字、表情和引用一起替换为按句发送的独立语音；未命中或准备失败时保留原批次。含图片或 @ 的回复保持原样。
+
+每个完整句子独立合成、独立母带，并按原文顺序逐条发送。少于六字的短语气句与邻句连读，避免碎片。全部音频准备成功后才替换原正文；投递中途失败停止后续发送，批次未完成时各段记为结果未知，不自动重发。
+
+## 选择已训练模型
+
+在 WebUI 插件配置的“语音包 → 当前模型”中选择候选模型并保存，插件会热加载对应的完整语音包。“候选模型”使用列表表单，每项填写模型名称和训练管线产出的 `voice-bundle.json` 路径，可直接添加、编辑、删除和排序。每个实例独立维护列表；添加后保存并重新打开配置页，新模型会出现在下拉选项中。删除当前模型前先切换到另一项。
+
+选择“自定义语音包”时使用 `bundle.manifest_path`，兼容已有配置。候选模型统一携带 GPT/SoVITS 权重、情绪参考、文本语言和推理参数；切换会清理尚未发送的旧配置语音，并校验新包资产。模型加载失败会记录在日志和 `/voice_status` 中。
+
+语音目标语言取自包内默认参考的 `prompt_lang`。日语、英语、韩语模型会向 Planner 和 Replyer 注入目标语言要求，并在合成前一次性逐句翻译；各句顺序、情绪和语速保持对应。合成入口检查目标语言字符并固定对应的单语言模式，译文异常时停止语音准备。文字回复继续使用对话语言。本地合成脚本不调用聊天模型，须直接提供目标语言文本。
 
 ## 情绪、表达情景与推理参数
 
@@ -69,7 +79,20 @@ GPT-SoVITS 文本推理不会生成旋律或乐谱时序；没有演唱参考时
 
 `inference` 还暴露 `top_k`、`top_p`、`temperature`、`text_split_method`、`speed_factor`、`fragment_interval`、`seed`、`parallel_infer`、`repetition_penalty` 等 GPT-SoVITS `api_v2` 参数。
 
-应用顺序固定为：基础 `inference` → 语音包中按参考 profile 固定的评测覆盖 → `vdp-scene-v1` 情景变换 → GPT-SoVITS → 可选 SoX → QQ。这样训练管线与插件使用同一组 scene 参数，且不会把母带处理烘焙进训练素材。
+每次合成都先生成独立 `RenderingPlan`：完整回复按 `。！？!?` 标记换行，保留标点、闭引号及句内逗号；默认 `cut0` 由上游消费这些换行。已配置的其他 `cut*` 方法仍可显式使用。随机 `seed=-1` 在计划生成时固定为实际种子。
+
+语音包 v1/v2 都支持可选顶层 `inference`；已有 `rendering` 结构可用于参考映射。有效参数依次应用：插件 `inference` → `rendering` 参考采样覆盖和内置场景变换 → 包内 `inference.defaults` → `inference.profiles[实际参考]` → `inference.scenes[场景]`。包内覆盖都是绝对值；发布评测模型时应填齐各场景的有效参数，让部署直接复用评测结果。
+
+```json
+"inference": {
+  "defaults": {"top_k": 20, "top_p": 0.96, "temperature": 1.0, "speed_factor": 1.0, "text_split_method": "cut0", "seed": 2333},
+  "profiles": {"neutral": {"temperature": 0.9}},
+  "scenes": {"speech": {"speed_factor": 1.0}, "asmr": {"speed_factor": 0.97}},
+  "text_replacements": {"德蕾琪娜·挽昼": "德蕾琪娜挽昼"}
+}
+```
+
+前三个对象支持现有 `InferenceConfig` 的字段，加载时校验类型、范围及 profile/scene 名称。`text_replacements` 为一次性字面替换；显式空对象保留全部姓名连接号，省略时保留现有角色姓名兼容规则。
 
 ### 可选 SoX 场景母带
 
@@ -99,7 +122,7 @@ voice_artifacts/
   events.jsonl.1          # 达到上限后的上一轮日志
 ```
 
-JSON 和日志只保存 `stream_id / message_id / turn_id`、字符数、配置代次、profile、scene、SoX、transport、SHA-256 和结果，不保存用户输入、回复正文或决策理由。默认保留 900 秒，最多 100 个产物、WAV 与 sidecar 合计 512 MiB；可调整：
+JSON 和日志保存 `stream_id / message_id / turn_id`、字符数、配置代次、profile、scene、SoX、transport、SHA-256 和结果。新产物的 `trace.rendering` 还保存 `bundle_id`、GPT/SoVITS/参考音频哈希、实际请求参数、实际种子、目标和参考文本哈希，以及稳定 `request_sha256`；正文和本地模型路径不写入该快照。默认保留 900 秒，最多 100 个产物、WAV 与 sidecar 合计 512 MiB；可调整：
 
 ```toml
 [artifacts]
@@ -125,10 +148,10 @@ event_log_max_bytes = 2097152
 默认本机包位于：
 
 ```text
-D:\MaiBot2\runtime\gpt_sovits_voice\bundles\dracaene-v5-e6-s4\voice-bundle.json
+D:\voice-dataset-pipeline\workspaces\dracaene_sunbringer\bundles\dracaene-v5-e6-s4\voice-bundle.json
 ```
 
-它使用 2026-08-21 统一评测选中的德蕾琪娜 GPT e6 + SoVITS e4（`v2ProPlus`），推理默认值为 `zh / cut0 / top_k=20 / top_p=0.96 / temperature=1.0 / speed_factor=1.04 / seed=2333`。原始训练根目录是 `D:\MaiBot2\runtime\dracaene_voice_training`；用户最初写出的 `dracaene\_voice\_training` 路径并不存在。
+它使用 2026-08-21 统一评测选中的德蕾琪娜 GPT e6 + SoVITS e4（`v2ProPlus`），推理默认值为 `zh / cut0 / top_k=20 / top_p=0.96 / temperature=1.0 / speed_factor=1.0 / seed=2333`。角色训练工作区与运行时语音包统一维护在 `D:\voice-dataset-pipeline\workspaces\dracaene_sunbringer`。
 
 这个既有本地包按 `legacy schema v1` 兼容读取：模型与参考音频仍执行长度和 SHA-256 校验，但因为原训练已完成且本任务不能替用户补写权利声明，它不会伪装成具备完整审计链的严格包，加载时会明确告警。它没有 `rendering`，因此先使用插件内与管线一致的 scene 参数，不做场景参考重映射。训练子模块新生成的包统一使用 `strict schema v2`，并额外强制 rights、provenance、相对路径和完整文件白名单；`rendering` 可选，一旦存在则严格拒绝 SoX binary、enabled 或任意 effects。
 
@@ -188,7 +211,7 @@ $python = Join-Path $pipeline '.venv\Scripts\python.exe'
   --training-result 'D:\voice-workspace\training\gpt_sovits\character_v1\training-result.json' `
   --artifacts 'D:\voice-workspace\training\gpt_sovits\character_v1\artifacts.json' `
   --dataset-metadata 'D:\voice-workspace\training\exports\dataset-id\metadata.json' `
-  --output 'D:\MaiBot2\runtime\gpt_sovits_voice\bundles\character.voice.v1'
+  --output 'D:\voice-dataset-pipeline\workspaces\character-slug\bundles\character.voice.v1'
 ```
 
 `--rendering-profile` 是可选输入，只允许 `scene_catalog/default_scene/supported_scenes/scene_reference_profiles/profile_sampling_overrides`；不能写入 SoX 路径、开关或 effect argv。本机是否启用母带仍由插件部署配置决定。
@@ -205,7 +228,7 @@ $python = Join-Path $pipeline '.venv\Scripts\python.exe'
 
 ## QQ 传输与失败语义
 
-自然回复替换固定使用标准 Base64 `VoiceComponent`：组件的 `content` 保存完整回复供 Maisaka 历史和后续对话使用，出站组件严格只有语音，不携带 `reply`。NapCat Adapter 有音频负载时只会编码一条 `record(base64://...)`，不会把正文再发成 QQ 文字。`max_audio_bytes` 默认 10 MB，为 16 MB 插件 RPC 帧保留编码余量。
+自然回复替换固定使用标准 Base64 `VoiceComponent`：每个组件保存对应句子，完整正文保留于 `processed_plain_text` 供 Maisaka 历史和后续对话使用，出站组件严格只有语音，不携带 `reply`。SnowLuma / NapCat 适配器将多个音频组件编码成依次执行的独立 `record(base64://...)` 消息，不会把正文再发成 QQ 文字。`max_audio_bytes` 默认 10 MB，为 16 MB 插件 RPC 帧保留编码余量。
 
 `delivery.transport` 只控制管理员 `/voice_test` 等直接投递：同机 NapCat 可使用 `voiceurl`，Adapter 收到 `file:///.../voice_artifacts/<artifact_id>.wav` 后交给 NapCat 转为 QQ Silk；跨主机或文件 ACL 不共享时使用 `base64`。无论哪种路径，最终 WAV 与发送结果都会在插件侧短期暂存。
 
@@ -222,3 +245,19 @@ Set-Location 'D:\MaiBot2\plugins\DogTwoMey_maibot-gpt-sovits-voice-plugin'
 ```
 
 市场发布前还需用当前 MaiBot 的 ManifestValidator 校验 `_manifest.json`。仓库根目录已保留 `_manifest.json`、`plugin.py`、`LICENSE`；训练 submodule 必须能由目标用户访问，并需自行初始化。
+
+## 本地生成与部署验证
+
+`scripts/synthesize-local.py` 使用插件的真实配置、模型包、句界处理、参考音频和 SoX 链路，只保存本地 WAV。它不向聊天平台发送消息。输出路径必须是新文件，同名 `.rendering.json` 记录实际参数、权重、参考音频和输出哈希。
+
+```powershell
+& 'D:\MaiBot2\.venv\Scripts\python.exe' `
+  'D:\MaiBot2\plugins\DogTwoMey_maibot-gpt-sovits-voice-plugin\scripts\synthesize-local.py' `
+  --text '你好，我是德蕾琪娜挽昼，希望你今天也能过得安心。' `
+  --profile neutral --scene speech `
+  --output 'D:\voice-dataset-pipeline\workspaces\dracaene_sunbringer\outputs\my-voice.wav'
+```
+
+长文本可改用 `--text-file 'D:\texts\dialogue.txt'`，与 `--text` 二选一。`--scene` 支持 `speech`（默认）、`audiobook`、`asmr`、`stage`、`singing`；唱歌场景只是表达及后处理预设，不提供旋律控制。`--no-sox` 保存未做母带处理的 TTS 输出，`--reuse-only` 要求配置的 API 已运行。默认允许根据配置启动服务；脚本退出时只关闭自身启动的服务。
+
+部署新的模型包只需更新 `config.toml` 的 `bundle.manifest_path`。应选择经过对照评测的模型包，并保留旧路径用于回退；本机部署路径不需要与代码默认值绑定为同一版本。

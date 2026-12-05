@@ -1,5 +1,6 @@
-"""使用固定 SoX allowlist 对 GPT-SoVITS WAV 做最终母带处理。"""
+"""使用固定 SoX allowlist 做音频母带与 QQ Silk 窄带防截尾补偿（全阻塞工作下沉线程）。"""
 
+from array import array
 from dataclasses import dataclass
 from io import BytesIO
 from pathlib import Path
@@ -11,10 +12,14 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import wave
 
 from .voice_scenes import SceneName, scene_profile
+
+
+TAIL_PAD_SECONDS = 0.15
 
 
 class SoXPostprocessError(RuntimeError):
@@ -22,14 +27,12 @@ class SoXPostprocessError(RuntimeError):
 
 
 class SoXConfig(Protocol):
-    """SoX 后处理所需的最小配置接口。"""
-
     binary: str
     output_bits: int
 
 
 @dataclass(frozen=True, slots=True)
-class _WavInfo:
+class WavInfo:
     channels: int
     sample_rate: int
     sample_width: int
@@ -37,57 +40,48 @@ class _WavInfo:
     peak: float
 
 
+# NOTE: QQ Silk 窄带转码会削弱高频并吞掉末尾约 100ms 尾音，故补充 85Hz 高通、存在感提亮与 150ms 末尾静音垫片。
 _SOX_EFFECTS: dict[SceneName, tuple[str, ...]] = {
-    SceneName.SPEECH: ("gain", "-n", "-3"),
-    SceneName.SINGING: ("highpass", "30", "0.707q", "gain", "-n", "-4"),
-    SceneName.AUDIOBOOK: (
-        "highpass",
-        "40",
-        "0.707q",
-        "equalizer",
-        "180",
-        "0.8q",
-        "0.5",
-        "equalizer",
-        "6500",
-        "1.1q",
-        "-0.5",
-        "gain",
-        "-n",
-        "-3.5",
+    SceneName.SPEECH: (
+        "highpass", "85", "0.707q",
+        "equalizer", "3200", "1.0q", "0.8",
+        "gain", "-n", "-3",
+        "pad", "0", f"{TAIL_PAD_SECONDS:.2f}",
     ),
-    SceneName.ASMR: ("gain", "-n", "-6"),
+    SceneName.SINGING: (
+        "highpass", "30", "0.707q",
+        "gain", "-n", "-4",
+        "pad", "0", f"{TAIL_PAD_SECONDS:.2f}",
+    ),
+    SceneName.AUDIOBOOK: (
+        "highpass", "65", "0.707q",
+        "equalizer", "180", "0.8q", "0.5",
+        "equalizer", "6500", "1.1q", "-0.5",
+        "gain", "-n", "-3.5",
+        "pad", "0", f"{TAIL_PAD_SECONDS:.2f}",
+    ),
+    SceneName.ASMR: (
+        "highpass", "60", "0.707q",
+        "gain", "-n", "-6",
+        "pad", "0", f"{TAIL_PAD_SECONDS:.2f}",
+    ),
     SceneName.STAGE: (
-        "highpass",
-        "65",
-        "0.707q",
-        "equalizer",
-        "2800",
-        "1.0q",
-        "0.8",
-        "gain",
-        "-n",
-        "-2.5",
+        "highpass", "85", "0.707q",
+        "equalizer", "2800", "1.0q", "0.8",
+        "gain", "-n", "-2.5",
+        "pad", "0", f"{TAIL_PAD_SECONDS:.2f}",
     ),
 }
 
-_CLIPPED_SAMPLES = re.compile(
-    r"(?:(\d+)\s+samples?\s+clipped|clipped\s+(\d+)\s+samples?)",
-    flags=re.IGNORECASE,
-)
+_CLIPPED_SAMPLES = re.compile(r"(?:(\d+)\s+samples?\s+clipped|clipped\s+(\d+)\s+samples?)", flags=re.IGNORECASE)
 
 
 class SoXPostprocessor:
-    """隐藏临时文件、子进程和 WAV 复验，只暴露 bytes 到 bytes 的接口。"""
+    """隐藏临时文件、子进程与 WAV 复验，确保不阻塞异步事件循环。"""
 
-    def __init__(
-        self,
-        config: SoXConfig,
-        runtime_dir: Path,
-        logger: logging.Logger,
-    ) -> None:
+    def __init__(self, config: SoXConfig, runtime_dir: Path, logger: logging.Logger) -> None:
         self.binary = _resolve_executable(config.binary)
-        if isinstance(config.output_bits, bool) or config.output_bits not in {16, 24}:
+        if config.output_bits not in {16, 24}:
             raise SoXPostprocessError("SoX output_bits 必须是 16 或 24")
         self.output_bits = config.output_bits
         self.runtime_dir = runtime_dir.expanduser().resolve()
@@ -95,96 +89,58 @@ class SoXPostprocessor:
         self.logger = logger
 
     def effects(self, scene: SceneName | str) -> tuple[str, ...]:
-        """返回当前输出位深下的固定场景效果链。"""
-
         name = scene_profile(scene).name
         effects = ("gain", "-h", *_SOX_EFFECTS[name])
         return (*effects, "dither") if self.output_bits == 16 else effects
 
-    async def process(
-        self,
-        audio_bytes: bytes,
-        scene: SceneName | str,
-        max_audio_bytes: int,
-    ) -> bytes:
-        """异步执行 SoX，并且只在全部复验通过后发布结果 bytes。"""
-
-        if isinstance(max_audio_bytes, bool) or not isinstance(max_audio_bytes, int):
-            raise SoXPostprocessError("max_audio_bytes 必须是整数")
+    async def process(self, audio_bytes: bytes, scene: SceneName | str, max_audio_bytes: int) -> bytes:
+        """异步运行 SoX 母带与静音补偿，并在工作线程内完成 WAV 结构与峰值校验。"""
         if max_audio_bytes <= 44:
             raise SoXPostprocessError("max_audio_bytes 必须大于 WAV 头长度")
-        source_info = _inspect_pcm_wav(audio_bytes, max_audio_bytes, "SoX 输入")
         name = scene_profile(scene).name
-
-        with tempfile.TemporaryDirectory(
-            prefix="gpt-sovits-sox-",
-            dir=self.runtime_dir,
-        ) as temporary_dir:
-            temporary_root = Path(temporary_dir)
-            source = temporary_root / "source.wav"
-            output = temporary_root / "mastered.wav"
+        source_info = await asyncio.to_thread(inspect_pcm_wav, audio_bytes, max_audio_bytes, "SoX 输入")
+        temp_dir = Path(await asyncio.to_thread(tempfile.mkdtemp, prefix="voice-sox-", dir=self.runtime_dir))
+        try:
+            source = temp_dir / "source.wav"
+            output = temp_dir / "mastered.wav"
             await asyncio.to_thread(source.write_bytes, audio_bytes)
 
             command = [
-                str(self.binary),
-                "-R",
-                "-D",
-                "-V1",
-                str(source),
-                "-b",
-                str(self.output_bits),
-                str(output),
-                *self.effects(name),
+                str(self.binary), "-R", "-D", "-V1", str(source),
+                "-b", str(self.output_bits), str(output), *self.effects(name),
             ]
-            process_kwargs: dict[str, Any] = {
-                "stdout": asyncio.subprocess.PIPE,
-                "stderr": asyncio.subprocess.PIPE,
-            }
+            kwargs: dict[str, Any] = {"stdout": asyncio.subprocess.PIPE, "stderr": asyncio.subprocess.PIPE}
             if os.name == "nt":
-                process_kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
+                kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
 
             try:
-                process = await asyncio.create_subprocess_exec(*command, **process_kwargs)
+                process = await asyncio.create_subprocess_exec(*command, **kwargs)
             except OSError as exc:
                 raise SoXPostprocessError(f"无法启动 SoX: {self.binary}: {exc}") from exc
 
             try:
                 stdout, stderr = await process.communicate()
             except asyncio.CancelledError:
-                cleanup_task = asyncio.create_task(_stop_process(process))
-                try:
-                    await asyncio.shield(cleanup_task)
-                except asyncio.CancelledError:
-                    await cleanup_task
-                except Exception:
-                    self.logger.exception("取消 SoX 后处理时未能确认子进程退出")
+                await _stop_process(process)
                 raise
 
-            return_code = process.returncode
-            if return_code is None:
-                return_code = await process.wait()
-            diagnostics = "\n".join(part.decode("utf-8", errors="replace") for part in (stdout, stderr) if part)
+            return_code = process.returncode if process.returncode is not None else await process.wait()
+            diagnostics = "\n".join(p.decode("utf-8", errors="replace") for p in (stdout, stderr) if p)
             if return_code != 0:
                 raise SoXPostprocessError(f"SoX 母带处理失败 ({return_code}): {diagnostics[-4000:]}")
-            clipped = [int(before or after) for before, after in _CLIPPED_SAMPLES.findall(diagnostics)]
-            if any(value > 0 for value in clipped):
+            if any(int(a or b) > 0 for a, b in _CLIPPED_SAMPLES.findall(diagnostics)):
                 raise SoXPostprocessError(f"SoX 报告采样削波: {diagnostics[-4000:]}")
 
-            mastered = await asyncio.to_thread(
-                _read_limited_file,
-                output,
-                max_audio_bytes,
+            mastered, output_info = await asyncio.to_thread(
+                _read_and_validate_output, output, source_info, self.output_bits, max_audio_bytes
             )
-            output_info = _inspect_pcm_wav(mastered, max_audio_bytes, "SoX 输出")
-            _validate_mastered_audio(source_info, output_info, self.output_bits)
             self.logger.info(
                 "SoX 母带处理完成: scene=%s bytes=%s sample_rate=%s frames=%s",
-                name.value,
-                len(mastered),
-                output_info.sample_rate,
-                output_info.frame_count,
+                name.value, len(mastered), output_info.sample_rate, output_info.frame_count,
             )
             return mastered
+        finally:
+            await asyncio.to_thread(shutil.rmtree, temp_dir, True)
 
 
 def _resolve_executable(binary: str | Path) -> Path:
@@ -204,8 +160,6 @@ def _resolve_executable(binary: str | Path) -> Path:
 
 
 async def _stop_process(process: asyncio.subprocess.Process) -> None:
-    """取消调用方时仍完成 terminate/kill 回收。"""
-
     if process.returncode is not None:
         return
     process.terminate()
@@ -217,16 +171,35 @@ async def _stop_process(process: asyncio.subprocess.Process) -> None:
         await asyncio.wait_for(process.wait(), 1.0)
 
 
-def _read_limited_file(path: Path, max_audio_bytes: int) -> bytes:
+def _read_and_validate_output(
+    path: Path, source: WavInfo, output_bits: int, max_audio_bytes: int
+) -> tuple[bytes, WavInfo]:
     if not path.is_file() or path.stat().st_size <= 44:
         raise SoXPostprocessError("SoX 未生成有效 WAV")
     size = path.stat().st_size
     if size > max_audio_bytes:
         raise SoXPostprocessError(f"SoX 输出体积 {size} 字节，超过上限 {max_audio_bytes} 字节")
-    return path.read_bytes()
+    mastered = path.read_bytes()
+    output = inspect_pcm_wav(mastered, max_audio_bytes, "SoX 输出", compute_peak=True)
+    if output.sample_width != output_bits // 8:
+        raise SoXPostprocessError(f"SoX 输出位深错误: expected={output_bits}, actual={output.sample_width * 8}")
+    if output.sample_rate != source.sample_rate or output.channels != source.channels:
+        raise SoXPostprocessError("SoX 改变了采样率或声道数")
+    expected_frames = source.frame_count + round(source.sample_rate * TAIL_PAD_SECONDS)
+    tolerance = max(2, round(source.sample_rate * 0.02))
+    if abs(output.frame_count - expected_frames) > tolerance:
+        raise SoXPostprocessError(
+            f"SoX 输出帧数异常: expected≈{expected_frames}, actual={output.frame_count} (source={source.frame_count})"
+        )
+    if output.peak >= 1.0:
+        raise SoXPostprocessError(f"SoX 输出发生削波: peak={output.peak:.6f}")
+    return mastered, output
 
 
-def _inspect_pcm_wav(payload: bytes, max_audio_bytes: int, label: str) -> _WavInfo:
+def inspect_pcm_wav(
+    payload: bytes, max_audio_bytes: int, label: str = "WAV", *, compute_peak: bool = False
+) -> WavInfo:
+    """校验未压缩 PCM WAV 完整性；仅在需要母带防削波审计时计算采样峰值。"""
     if not payload:
         raise SoXPostprocessError(f"{label}为空")
     if len(payload) > max_audio_bytes:
@@ -250,44 +223,28 @@ def _inspect_pcm_wav(payload: bytes, max_audio_bytes: int, label: str) -> _WavIn
     expected_size = channels * sample_width * frame_count
     if len(frame_bytes) != expected_size:
         raise SoXPostprocessError(f"{label}帧数据被截断: expected={expected_size}, actual={len(frame_bytes)}")
-    return _WavInfo(
-        channels=channels,
-        sample_rate=sample_rate,
-        sample_width=sample_width,
-        frame_count=frame_count,
-        peak=_pcm_peak(frame_bytes, sample_width),
-    )
+    peak = _fast_pcm_peak(frame_bytes, sample_width) if compute_peak else 0.0
+    return WavInfo(channels, sample_rate, sample_width, frame_count, peak)
 
 
-def _pcm_peak(frame_bytes: bytes, sample_width: int) -> float:
-    """PCM 整数天然没有 NaN/Inf；同时计算归一化绝对峰值。"""
-
+def _fast_pcm_peak(frame_bytes: bytes, sample_width: int) -> float:
+    """利用 C 层 array 快速计算 16/32-bit 峰值，24-bit 回退步进读取（始终在工作线程调用）。"""
+    if not frame_bytes:
+        return 0.0
     if sample_width == 1:
-        peak = max((abs(value - 128) for value in frame_bytes), default=0)
-        return peak / 128.0
+        return max(abs(b - 128) for b in frame_bytes) / 128.0
+    if sample_width == 2 and sys.byteorder == "little":
+        samples = array("h")
+        samples.frombytes(frame_bytes)
+        peak = max(abs(min(samples)), abs(max(samples)))
+        return peak / 32768.0
+    if sample_width == 4 and sys.byteorder == "little":
+        samples_i = array("i")
+        samples_i.frombytes(frame_bytes)
+        peak = max(abs(min(samples_i)), abs(max(samples_i)))
+        return peak / float(1 << 31)
     peak = max(
-        (
-            abs(int.from_bytes(frame_bytes[offset : offset + sample_width], "little", signed=True))
-            for offset in range(0, len(frame_bytes), sample_width)
-        ),
-        default=0,
+        abs(int.from_bytes(frame_bytes[i : i + sample_width], "little", signed=True))
+        for i in range(0, len(frame_bytes), sample_width)
     )
     return peak / float(1 << (sample_width * 8 - 1))
-
-
-def _validate_mastered_audio(
-    source: _WavInfo,
-    output: _WavInfo,
-    output_bits: int,
-) -> None:
-    if output.sample_width != output_bits // 8:
-        raise SoXPostprocessError(f"SoX 输出位深错误: expected={output_bits}, actual={output.sample_width * 8}")
-    if output.sample_rate != source.sample_rate:
-        raise SoXPostprocessError(f"SoX 改变了采样率: {source.sample_rate} -> {output.sample_rate}")
-    if output.channels != source.channels:
-        raise SoXPostprocessError(f"SoX 改变了声道数: {source.channels} -> {output.channels}")
-    tolerance = max(1, round(source.sample_rate * 0.01))
-    if abs(output.frame_count - source.frame_count) > tolerance:
-        raise SoXPostprocessError(f"SoX 改变了音频时长: {source.frame_count} -> {output.frame_count} frames")
-    if output.peak >= 1.0:
-        raise SoXPostprocessError(f"SoX 输出发生削波: peak={output.peak:.6f}")
